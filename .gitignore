@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.venv/
+venv/
+env/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local config that shouldn't be shared
+config.local.ini
+.env
+*.env
+
+# Runtime
+*.log
+
+# InsightFace local model cache (downloaded weights, ~280MB)
+~/.insightface/
+models/
+
+# Training output (don't commit extracted clips)
+output/
+*.mp4
+*.mkv
+*.webm
+
+# But keep these tracked if they ever land in repo root
+!launch.bat

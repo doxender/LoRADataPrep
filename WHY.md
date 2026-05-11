@@ -1,0 +1,56 @@
+# Why we built LoRA Data Prep
+
+## The pain
+
+Dan: "I don't know how to develop a LORA. Can you create a program that will take our 10, 5 min clips and cut out the snips we need to input to the LORA?"
+
+Training a Wan 2.2 video LoRA needs short (2-4 sec), in-focus, on-subject snippets. The raw input is ~10 x 5-min source clips per actor — call it ~50 minutes of footage. Most of those minutes are unusable for training: off-subject cutaways, blurry pans, awkward transition frames, scenes where the subject isn't in frame, scenes where someone else is.
+
+Doing this by hand:
+
+1. Open each source clip in a video editor
+2. Scrub through 5 minutes looking for in-focus, on-subject moments
+3. Mark cut points
+4. Export 30-ish 3-sec snippets per clip
+5. Write a caption sidecar for each
+6. Repeat for 10 source clips = 50 min of scrubbing per actor
+
+That's an afternoon per actor. Doesn't scale to a casting roster.
+
+## What we tried first
+
+- Manual scrub-and-cut in DaVinci / Premiere — works but is the pain above.
+- Random fixed-interval slicing (every 3 sec) — produces too much garbage: blurry frames, missing-subject frames, awkward shot-boundary cuts.
+- Scene-detection alone (PySceneDetect) — gets shot boundaries right but doesn't filter for sharpness or subject identity. Every actor crop, every background plate, gets equal weight.
+
+## Why those didn't work
+
+Manual is the obvious pain. Pure random slicing produces ~70% trash that has to be hand-culled anyway (no time saved). Scene detection alone solves the *cut* problem but not the *quality* or *identity* problems — and identity matters: training data for actor A should not include 3-sec snippets where actor A is off-screen.
+
+## What this does instead
+
+Three-stage local pipeline:
+
+1. **Cut** — PySceneDetect finds shot boundaries; slice each shot into 3-sec candidates.
+2. **Filter for sharpness** — OpenCV Laplacian variance on 5 sampled frames per candidate; drop the blurry ones.
+3. **Filter for identity** — InsightFace embedding match against a reference image set (5-20 stills of the subject); drop candidates where max similarity across sampled frames falls below threshold. If no reference set provided, fall back to face-presence-only (any face = keep).
+
+Output: a folder of `<subject>_NNN.mp4` + `<subject>_NNN.txt` caption stub + `<subject>_NNN.json` metadata sidecar — drop-in ready for musubi-tuner or diffusion-pipe.
+
+Targets ~30 clips per source video (capped to prevent over-representation of any single clip). Across 10 source clips that's ~300 candidates surfaced; user reviews, keeps the winners, discards the rest. Cuts the scrub-and-cut afternoon down to a 20-minute review pass.
+
+## Anti-goals
+
+- **Not** a LoRA trainer. Output feeds musubi-tuner / diffusion-pipe; those do the training.
+- **Not** an auto-captioner. v0.0.1 writes a caption stub containing just the subject name. Auto-captioning (CogVLM2, JoyCaption) is v0.0.2.
+- **Not** a video editor. No timeline, no trimming UI. Filter + extract + move on.
+- **Not** cloud-anything. AI Actor project standing rule: nothing leaves the building. One-time HuggingFace model-weight downloads (InsightFace `buffalo_l`) are local-thereafter; no runtime API calls.
+- **Not** trying to be a polished product. Tkinter forms app + CLI. If it works, ship.
+
+## Why this is a separate tool from NarrativeStitcher / MultiClipGenerator
+
+NarrativeStitcher + MultiClipGenerator are **inference-side** (workflow generation for ComfyUI render). LoRADataPrep is **training-side** (data prep for LoRA training). Different stage of the pipeline, different dependencies (PySceneDetect, InsightFace vs. ComfyUI workflow JSON), different audience (training engineer vs. creative director). Keeping them separate keeps each tool small.
+
+## Established
+
+2026-05-11 — Dan kicking off the AI actor POC. First target: Young Ginger Lynn LoRA from ~10 x 5-min source clips. If the pipeline produces a usable LoRA from this input, the casting roster expands.

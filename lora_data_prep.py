@@ -57,6 +57,10 @@ class App:
             "min_face_size_p2": StringVar(value="80"),
             "max_other_person_area": StringVar(value="0.15"),
             "fps_target": StringVar(value="24"),
+            "crop_to_target": BooleanVar(value=False),
+            "crop_margin": StringVar(value="20.0"),
+            "crop_min_dim": StringVar(value="256"),
+            "reject_overlap": BooleanVar(value=False),
         }
 
         self._proc: subprocess.Popen | None = None
@@ -174,16 +178,38 @@ class App:
             row=3, column=3, sticky="w", padx=6, pady=3
         )
 
-        # row 4: output fps
+        # row 4: output fps + crop margin
         ttk.Label(step2, text="Output FPS").grid(row=4, column=0, sticky="w",
                                                   padx=6, pady=3)
         ttk.Entry(step2, textvariable=self.vars["fps_target"], width=10).grid(
             row=4, column=1, sticky="w", padx=6, pady=3
         )
+        ttk.Label(step2, text="Crop margin (%)").grid(row=4, column=2, sticky="w",
+                                                       padx=6, pady=3)
+        ttk.Entry(step2, textvariable=self.vars["crop_margin"], width=10).grid(
+            row=4, column=3, sticky="w", padx=6, pady=3
+        )
 
-        # row 5: buttons
+        # row 5: crop min dim
+        ttk.Label(step2, text="Crop min dim (px)").grid(row=5, column=0, sticky="w",
+                                                         padx=6, pady=3)
+        ttk.Entry(step2, textvariable=self.vars["crop_min_dim"], width=10).grid(
+            row=5, column=1, sticky="w", padx=6, pady=3
+        )
+
+        # row 6: crop / overlap checkboxes
+        ttk.Checkbutton(step2, text="Crop to target (drop co-stars in different region)",
+                         variable=self.vars["crop_to_target"]).grid(
+            row=6, column=0, columnspan=2, sticky="w", padx=6, pady=3
+        )
+        ttk.Checkbutton(step2, text="Reject overlap (drop frames where bodies touch)",
+                         variable=self.vars["reject_overlap"]).grid(
+            row=6, column=2, columnspan=2, sticky="w", padx=6, pady=3
+        )
+
+        # row 7: buttons
         s2_btns = ttk.Frame(step2)
-        s2_btns.grid(row=5, column=0, columnspan=4, sticky="w", padx=4, pady=6)
+        s2_btns.grid(row=7, column=0, columnspan=4, sticky="w", padx=4, pady=6)
         self.btn_step2 = ttk.Button(s2_btns, text="Extract Spans",
                                      command=self._on_step2)
         self.btn_step2.pack(side=LEFT, padx=4)
@@ -332,6 +358,8 @@ class App:
             int(self.vars["min_face_size_p2"].get())
             float(self.vars["max_other_person_area"].get())
             int(self.vars["fps_target"].get())
+            float(self.vars["crop_margin"].get())
+            int(self.vars["crop_min_dim"].get())
         except ValueError as e:
             messagebox.showerror("LoRA Data Prep",
                                   f"Numeric field invalid: {e}")
@@ -366,8 +394,14 @@ class App:
             "--match-threshold", self.vars["match_threshold"].get(),
             "--min-face-size", self.vars["min_face_size_p2"].get(),
             "--max-other-person-area", self.vars["max_other_person_area"].get(),
+            "--crop-margin", self.vars["crop_margin"].get(),
+            "--crop-min-dim", self.vars["crop_min_dim"].get(),
             "--fps-target", self.vars["fps_target"].get(),
         ]
+        if self.vars["crop_to_target"].get():
+            cmd.append("--crop-to-target")
+        if self.vars["reject_overlap"].get():
+            cmd.append("--reject-overlap")
 
         self._launch_subprocess(cmd, self.btn_step2, "Extract Spans")
 

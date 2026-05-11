@@ -4,6 +4,34 @@ Newest entries on top.
 
 ---
 
+## v0.0.3 — 2026-05-11 — Crop-to-target + reject-overlap
+
+**By:** Claude in session with Dan.
+
+**Context:** Dan observed that source footage often has the target in one spatial region of the frame and co-stars in a non-overlapping region: "I see a lot of clips where it's possible to use the top, bottom, left, or right but not two of those." Pushback steered him off a grey-mask idea (would have baked a grey-void bias into the LoRA) toward a directional crop approach: just take the target's quadrant, drop the rest of the frame entirely. Plus a companion `--reject-overlap` for frames where target and co-star are physically touching (unsalvageable).
+
+**Shipped:**
+
+- `--crop-to-target` flag on `spans` subcommand: per surviving span, compute the union of target-person YOLO bboxes across the span, add a configurable margin, clamp to frame bounds, evenize for libx264, apply via ffmpeg `crop` filter. Drops out-of-region co-stars entirely; preserves natural background.
+- `--crop-margin` (default 20%): extra padding around the union bbox.
+- `--crop-min-dim` (default 256 px): floor for cropped width/height; fall back to full frame if too small (avoid useless tiny crops on edge-of-frame subjects).
+- `--reject-overlap` flag: in relaxed mode, drop any frame where the target's person bbox intersects any other person's bbox (IoU > 0). Treats "bodies touching" as unsalvageable for clean training data.
+- `label_frame()` now returns the matched target's YOLO person bbox alongside label / sim / counts.
+- Span dict carries `target_union_bbox` (smallest rect containing target across the span) for crop use, surfaced into per-clip metadata sidecar as `crop: {x, y, w, h, source_w, source_h, margin_pct}`.
+- GUI: two new checkboxes ("Crop to target" + "Reject overlap"), plus crop margin / crop min dim entries in STEP 2 frame.
+- Per-clip JSON sidecar now includes `reject_overlap` and `crop` fields; `_summary.json` includes `crops_applied`, `crops_skipped_too_small`, `reject_overlap` flag state.
+
+**Not built (parked for v0.0.4):**
+
+- Dynamic crop (per-frame interpolated, smooth tracking pan) — current implementation uses one constant union bbox per span
+- Video inpainting (ProPainter / E2FGVI) for salvaging overlap frames
+
+**Tradeoff acknowledged:** crop output has variable aspect ratio. Training tooling (musubi-tuner, diffusion-pipe) handles this via internal resize; if you want a fixed-aspect output, pad downstream — we don't pad with grey (would reintroduce the grey-void bias problem the crop was meant to avoid).
+
+**Not tested end-to-end** in this session (no source video exercised yet). Syntax + CLI argparse + GUI imports verified clean.
+
+---
+
 ## v0.0.2 — 2026-05-11 — Face-bootstrap + SOLO span detection
 
 **By:** Claude in session with Dan.

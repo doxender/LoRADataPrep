@@ -1,6 +1,6 @@
 # LoRADataPrep — CONTEXT
 
-**Version:** v0.0.2 (face-bootstrap + SOLO span detection + tier1/tier2 routing)
+**Version:** v0.0.3 (face-bootstrap + SOLO spans + tier1/tier2 + crop-to-target + reject-overlap)
 **Status:** Active. Training-side data prep for the AI Actor POC.
 **Language:** Python 3.10+ (3.14 OK with MSVC Build Tools for insightface compile)
 **Audience:** Dan (and any future operator) preparing input data for Wan 2.2 video LoRA training.
@@ -228,14 +228,26 @@ Moves to `config.ini` in v0.0.3.
 - WHY.md only changes if purpose shifts (rare).
 - HISTORY.md (Claude's cross-session log) gets an append for material work.
 
-## Open items for v0.0.3+
+## v0.0.3 additions on top of v0.0.2
+
+- **`--crop-to-target`** (spans subcommand): per surviving span, compute the union of target-person YOLO bboxes across all SOLO frames of the span. Add `--crop-margin` (default 20%), clamp to source frame bounds, evenize for libx264. Apply via ffmpeg `crop=W:H:X:Y` filter. Output: variable-aspect crops focused on the target; co-stars in spatially-separated regions are dropped from the frame entirely. Natural background preserved (in contrast to grey-masking, which would bake a void-background bias into the LoRA).
+- **`--crop-min-dim`** (default 256 px): if cropped W or H would fall below this, the crop is skipped for that span (full frame used instead). Avoids tiny useless crops on edge-of-frame subjects.
+- **`--reject-overlap`** (spans subcommand): in relaxed mode, drop any frame where the target's YOLO person bbox intersects another person's bbox (IoU > 0). "Bodies touching" frames are unsalvageable for clean training; this turns them into NOT_SOLO. Strict mode is unaffected (person_count == 1 by definition).
+- `label_frame()` returns the matched target's bbox (5th return value).
+- `run_length_encode_spans()` carries `target_bboxes` per span; computes `target_union_bbox` at finalize.
+- `extract_clip()` accepts optional `crop_xywh` tuple to inject ffmpeg crop filter.
+- Per-clip JSON sidecar gains `reject_overlap` and `crop` fields; `_summary.json` gains `crops_applied` / `crops_skipped_too_small` counters.
+- GUI: STEP 2 frame gains "Crop to target" and "Reject overlap" checkboxes plus crop margin / crop min dim entries.
+
+## Open items for v0.0.4+
 
 - [ ] Auto-captioning via local CogVLM2 or JoyCaption (caption stub → real caption)
 - [ ] `config.ini` for paths instead of hardcoding
 - [ ] Explicit `onnxruntime-gpu` dependency
 - [ ] Body re-identification (torchreid OSNet) for face-not-visible target frames
 - [ ] Image LoRA mode — output stills instead of video clips (SDXL / Flux)
-- [ ] Per-shot crop / framing normalization (faces centered, consistent aspect)
+- [ ] Per-frame dynamic crop (smooth tracking pan) instead of static union bbox per span
+- [ ] Video inpainting (ProPainter / E2FGVI) for salvaging overlap frames
 - [ ] Drag-to-reorder reference image priority
 - [ ] Optional GPU ffmpeg encode (h264_nvenc) for large batches
 - [ ] Preview pane: thumbnail grid before commit

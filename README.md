@@ -133,6 +133,12 @@ pip install -r requirements.txt
 --match-threshold FLOAT    cosine similarity floor                              default 0.4
 --min-face-size INT        min face bbox edge (px)                              default 80
 --max-other-person-area F  relaxed mode: max frame fraction for non-target      default 0.15
+--reject-overlap           relaxed mode: drop frames where target+co-star bbox  off by default
+                           IoU > 0 ("bodies touching")
+--crop-to-target           crop output clips to union of target person bboxes   off by default
+                           across the span (drops out-of-region co-stars)
+--crop-margin FLOAT        crop mode: % margin around target union bbox         default 20.0
+--crop-min-dim INT         crop mode: skip crop if W or H < this (px)           default 256
 --fps-target INT           output mp4 fps                                       default 24
 ```
 
@@ -176,13 +182,15 @@ In **relaxed** mode, additionally:
 
 Tier 1 is the cleanest training data. Tier 2 is acceptable supplement if Tier 1 yield is too low. Drop both into musubi-tuner / diffusion-pipe as your training dataset; review and prune borderline tier2 clips first.
 
-## Limitations / known gaps (v0.0.2)
+## Limitations / known gaps (v0.0.3)
 
-- **Caption stub only.** Every `.txt` contains just the subject name. Real captioning (CogVLM2, JoyCaption) is v0.0.3.
-- **Face-not-visible frames are still dropped.** If the target's face goes off-screen but their body is the prominent figure, the clip is lost. Body re-identification (torchreid) is v0.0.3.
-- **Hardcoded ffmpeg fallback path.** Dan's ComfyUI venv path baked in. Moves to `config.ini` in v0.0.3.
-- **YOLO and InsightFace run sequentially per frame.** Could be batched / parallelized for ~2-4× throughput; v0.0.3.
-- **No image LoRA mode.** Output is always video clips. SDXL/Flux still LoRAs need a `--stills` mode that drops single frames; v0.0.3.
+- **Caption stub only.** Every `.txt` contains just the subject name. Real captioning (CogVLM2, JoyCaption) is v0.0.4.
+- **Face-not-visible frames are still dropped.** If the target's face goes off-screen but their body is the prominent figure, the clip is lost. Body re-identification (torchreid) is v0.0.4.
+- **Crop is static per span, not dynamic.** Crop window is the union bbox across all SOLO frames of the span. If the target moves a lot within a span, the crop ends up wide. Per-frame dynamic crop (smooth tracking pan) is v0.0.4.
+- **Hardcoded ffmpeg fallback path.** Dan's ComfyUI venv path baked in. Moves to `config.ini` in v0.0.4.
+- **YOLO and InsightFace run sequentially per frame.** Could be batched / parallelized for ~2-4× throughput; v0.0.4.
+- **No image LoRA mode.** Output is always video clips. SDXL/Flux still LoRAs need a `--stills` mode; v0.0.4.
+- **No video inpainting** for salvaging frames where target and co-star physically overlap. ProPainter is v0.0.4 territory.
 - **Tkinter ugly.** Forms app, not polished. Switch to PyQt/Gradio if appearance matters later.
 
 ## See also

@@ -62,3 +62,19 @@ Same day, the v0.0.1 pain point surfaced: it required the user to externally sou
 v0.0.2 makes the source video its own reference data source. Phase 1 extracts and clusters faces from the source; the user culls non-target faces in File Explorer (deleting the wrong faces, keeping the right ones). Phase 2 uses the survivors as the reference set and detects continuous SOLO target spans (YOLO person count = 1 + InsightFace match), routing strict spans to `tier1/` and relaxed (minor co-star area) spans to `tier2/`. Output is variable-length scene spans, not arbitrary fixed-duration windows — natural for review and natural for training.
 
 Dan also accepted that "rando legs in frame" is sometimes acceptable training input, which is what the tier2/relaxed branch covers. Tier1 stays the clean backbone; tier2 supplements if tier1 yield is too low.
+
+## v0.0.3 evolution — crop-to-target + reject-overlap
+
+Same day, looking at tier2 yield from v0.0.2's relaxed mode, Dan flagged a different angle on the contamination problem: "I see a lot of clips where it's possible to use the top, bottom, left, or right but not two of those. I'm trying to figure out some way to remove the stuff we don't want and preserve the stuff we do want."
+
+First proposal: mask out non-target persons by greying them out. Pushback: greying everything-but-target bakes a "ginger_lynn = grey background" bias into the LoRA, which then bleeds into inference outputs as halos, grey patches, and unnatural void regions. A subsequent refinement ("mask only the co-star body, keep the rest of the scene") improves things but still leaves a grey-blob pattern the LoRA learns as part of identity.
+
+The real insight was hidden in Dan's framing: "top, bottom, left, or right but not two of those" describes **spatial separation**, which is a crop problem, not a mask problem. If the target is in one quadrant and the co-star is in another non-overlapping quadrant, you don't need to mask anything — you crop the frame to just the target's region and the co-star leaves the frame entirely. No mask edges, no grey patches, no bias. Natural background preserved (just less of it).
+
+v0.0.3 adds **`--crop-to-target`** to the `spans` subcommand: per surviving span, compute the union of the target's YOLO person bboxes across all SOLO frames in the span, add a configurable margin, clamp to source frame bounds, evenize for libx264, and apply via ffmpeg's `crop` filter. Output: variable-aspect clips focused on the target. Co-stars in spatially-separated regions are dropped from the frame entirely.
+
+Companion flag **`--reject-overlap`** addresses the cases where directional crop CAN'T help: frames where the target's bbox physically intersects another person's bbox (bodies touching, lap-sitting, embracing). Those frames are unsalvageable for clean identity training — no rectangular crop isolates the target. v0.0.3 in relaxed mode optionally drops those frames to NOT_SOLO instead of trying to keep them as tier2.
+
+What this combination buys: cleaner tier2 training data when used together with relaxed mode. Tier2 spans now look like "Ginger in her natural spatial region, no co-star pixels in frame" — almost as clean as tier1, drawn from much more of the source catalog.
+
+What it doesn't solve: target-occluded-by-co-star frames (her body is in frame but partially blocked). Video inpainting (ProPainter / E2FGVI) could salvage those — parked for v0.0.4 if the v0.0.3 yield still isn't enough.

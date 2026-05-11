@@ -185,7 +185,11 @@ def build_reference_embedding(reference_folder: Path,
 # --------------------------------------------------------------------------- #
 
 def extract_clip(ffmpeg: str, source: Path, start_sec: float, end_sec: float,
-                 out_path: Path, fps: int) -> bool:
+                 out_path: Path, fps: int,
+                 crop_xywh: Optional[Tuple[int, int, int, int]] = None) -> bool:
+    """Extract clip via ffmpeg. If crop_xywh = (x, y, w, h) is given, apply
+    an ffmpeg crop filter (libx264 needs even W/H; caller is responsible
+    for evenizing the values)."""
     duration = end_sec - start_sec
     if duration <= 0:
         return False
@@ -196,13 +200,18 @@ def extract_clip(ffmpeg: str, source: Path, start_sec: float, end_sec: float,
         "-i", str(source),
         "-t", f"{duration:.3f}",
         "-an",
+    ]
+    if crop_xywh is not None:
+        x, y, w, h = crop_xywh
+        cmd.extend(["-vf", f"crop={w}:{h}:{x}:{y}"])
+    cmd.extend([
         "-r", str(fps),
         "-c:v", "libx264",
         "-preset", "fast",
         "-crf", "18",
         "-pix_fmt", "yuv420p",
         str(out_path),
-    ]
+    ])
     try:
         result = subprocess.run(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False
@@ -211,6 +220,23 @@ def extract_clip(ffmpeg: str, source: Path, start_sec: float, end_sec: float,
     except Exception as e:
         print(f"[ffmpeg] error on {out_path.name}: {e}")
         return False
+
+
+def evenize(v: int) -> int:
+    """Round down to the nearest even integer (libx264 requirement)."""
+    return v - (v % 2)
+
+
+def union_bbox(bboxes: List[np.ndarray]) -> Optional[np.ndarray]:
+    """Smallest [x1, y1, x2, y2] rectangle containing all given bboxes."""
+    valid = [b for b in bboxes if b is not None]
+    if not valid:
+        return None
+    x1 = min(float(b[0]) for b in valid)
+    y1 = min(float(b[1]) for b in valid)
+    x2 = max(float(b[2]) for b in valid)
+    y2 = max(float(b[3]) for b in valid)
+    return np.array([x1, y1, x2, y2], dtype=np.float64)
 
 
 # --------------------------------------------------------------------------- #
@@ -466,8 +492,21 @@ def label_frame(frame: np.ndarray, app, yolo,
                 match_threshold: float,
                 min_face_size: int,
                 mode: str,
-                max_other_person_area: float) -> Tuple[str, float, int, float]:
-    """Return (label, best_match_sim, person_count, other_person_area_frac)."""
+                max_other_person_area: float,
+                reject_overlap: bool = False
+                ) -> Tuple[str, float, int, float, Optional[np.ndarray]]:
+    """Return (label, best_match_sim, person_count, other_person_area_frac,
+    target_person_bbox).
+
+    target_person_bbox is the YOLO person box associated with the matched
+    target face (via max IoU between face bbox and person boxes), or None
+    when no target was identified in this frame.
+
+    If reject_overlap=True (only meaningful in relaxed mode), any frame
+    where another person's bbox intersects the target's bbox (IoU > 0)
+    is downgraded to NOT_SOLO — treating "bodies touching" as
+    unsalvageable for clean training data.
+    """
     h, w = frame.shape[:2]
     frame_area = float(h * w)
 
@@ -483,7 +522,7 @@ def label_frame(frame: np.ndarray, app, yolo,
     # InsightFace: faces + best match
     faces = app.get(frame)
     if not faces:
-        return LBL_NOT_SOLO, 0.0, person_count, 0.0
+        return LBL_NOT_SOLO, 0.0, person_count, 0.0, None
 
     # find best matching face
     best_sim = 0.0
@@ -499,22 +538,34 @@ def label_frame(frame: np.ndarray, app, yolo,
             best_face = f
 
     if best_face is None or best_sim < match_threshold:
-        return LBL_NOT_SOLO, best_sim, person_count, 0.0
+        return LBL_NOT_SOLO, best_sim, person_count, 0.0, None
+
+    # identify which person box contains the matched face (best IoU);
+    # serves as the target bbox for crop and overlap checks.
+    target_bbox: Optional[np.ndarray] = None
+    target_idx = -1
+    if persons:
+        face_bbox = np.array(best_face.bbox)
+        ious = [iou(face_bbox, np.array(p)) for p in persons]
+        target_idx = int(np.argmax(ious))
+        target_bbox = np.array(persons[target_idx], dtype=np.float64)
 
     # Strict: exactly 1 person and that person matches
     if person_count == 1:
-        return LBL_SOLO_STRICT, best_sim, person_count, 0.0
+        return LBL_SOLO_STRICT, best_sim, person_count, 0.0, target_bbox
 
     # Multi-person: only relaxed mode can keep
     if mode != "relaxed":
-        return LBL_NOT_SOLO, best_sim, person_count, 0.0
+        return LBL_NOT_SOLO, best_sim, person_count, 0.0, target_bbox
 
-    # identify which person box contains the target's face (best IoU)
-    if persons:
-        ious = [iou(np.array(best_face.bbox), np.array(p)) for p in persons]
-        target_idx = int(np.argmax(ious))
-    else:
-        target_idx = -1
+    # Reject-overlap: if target's box intersects any other person's box,
+    # treat the frame as unsalvageable (bodies touching → can't isolate)
+    if reject_overlap and target_bbox is not None and persons:
+        for i, p in enumerate(persons):
+            if i == target_idx:
+                continue
+            if iou(target_bbox, np.array(p)) > 0.0:
+                return LBL_NOT_SOLO, best_sim, person_count, 0.0, target_bbox
 
     other_area_total = 0.0
     for i, p in enumerate(persons):
@@ -524,21 +575,26 @@ def label_frame(frame: np.ndarray, app, yolo,
     other_frac = float(other_area_total / frame_area) if frame_area > 0 else 0.0
 
     if other_frac < max_other_person_area:
-        return LBL_SOLO_RELAXED, best_sim, person_count, other_frac
-    return LBL_NOT_SOLO, best_sim, person_count, other_frac
+        return LBL_SOLO_RELAXED, best_sim, person_count, other_frac, target_bbox
+    return LBL_NOT_SOLO, best_sim, person_count, other_frac, target_bbox
 
 
-def run_length_encode_spans(frame_log: List[Tuple[float, str, float, int, float]],
-                            sample_fps: float,
-                            min_span_sec: float,
-                            max_gap_sec: float) -> List[Dict]:
+def run_length_encode_spans(
+    frame_log: List[Tuple[float, str, float, int, float, Optional[np.ndarray]]],
+    sample_fps: float,
+    min_span_sec: float,
+    max_gap_sec: float,
+) -> List[Dict]:
     """Convert a sequential frame log into span dicts.
 
-    frame_log entries: (frame_time, label, sim, person_count, other_frac)
+    frame_log entries: (frame_time, label, sim, person_count, other_frac,
+                        target_bbox or None).
 
     A span is a maximal run of SOLO_STRICT or SOLO_RELAXED frames, allowing
     up to max_gap_sec contiguous NOT_SOLO frames internally (the gap is
-    "swallowed" rather than breaking the span).
+    "swallowed" rather than breaking the span). Each surviving span also
+    carries `target_bboxes` (list of bboxes for SOLO frames inside it) and
+    `target_union_bbox` (union of those bboxes) for downstream crop use.
     """
     spans: List[Dict] = []
     cur: Optional[Dict] = None
@@ -546,7 +602,7 @@ def run_length_encode_spans(frame_log: List[Tuple[float, str, float, int, float]
     max_gap_frames = max_gap_sec * sample_fps
 
     for entry in frame_log:
-        t, lbl, sim, pcount, ofrac = entry
+        t, lbl, sim, pcount, ofrac, tbbox = entry
         is_solo = (lbl == LBL_SOLO_STRICT or lbl == LBL_SOLO_RELAXED)
         if is_solo:
             if cur is None:
@@ -558,6 +614,7 @@ def run_length_encode_spans(frame_log: List[Tuple[float, str, float, int, float]
                     "sim_max": sim,
                     "sim_mean_n": 1,
                     "sim_mean_sum": sim,
+                    "target_bboxes": [tbbox] if tbbox is not None else [],
                 }
             else:
                 cur["end_sec"] = t
@@ -566,6 +623,8 @@ def run_length_encode_spans(frame_log: List[Tuple[float, str, float, int, float]
                 cur["sim_max"] = max(cur["sim_max"], sim)
                 cur["sim_mean_n"] += 1
                 cur["sim_mean_sum"] += sim
+                if tbbox is not None:
+                    cur["target_bboxes"].append(tbbox)
                 gap_count = 0
         else:
             if cur is not None:
@@ -580,11 +639,13 @@ def run_length_encode_spans(frame_log: List[Tuple[float, str, float, int, float]
     if cur is not None and (cur["end_sec"] - cur["start_sec"]) >= min_span_sec:
         spans.append(cur)
 
-    # tier classification: tier1 if all frames in span are STRICT; else tier2
+    # post-process: tier, mean sim, union bbox; strip per-frame heavy data
     for s in spans:
         s["tier"] = 1 if s["labels"].get(LBL_SOLO_RELAXED, 0) == 0 else 2
         s["sim_mean"] = (s["sim_mean_sum"] / s["sim_mean_n"]) if s["sim_mean_n"] > 0 else 0.0
-        # frames are big; strip before serialization
+        s["target_union_bbox"] = union_bbox(s["target_bboxes"])
+        # strip transient accumulators (per-frame raw lists kept on the span
+        # for cmd_spans to use; serializer downstream pops them)
         s.pop("sim_mean_sum", None)
         s.pop("sim_mean_n", None)
 
@@ -653,6 +714,8 @@ def cmd_spans(args: argparse.Namespace) -> int:
     all_spans: List[Dict] = []
     global_counter = [0]
     per_video_stats: List[Dict] = []
+    n_crops_applied = 0
+    n_crops_skipped_small = 0
 
     t0 = time.time()
     for vid in videos:
@@ -667,9 +730,12 @@ def cmd_spans(args: argparse.Namespace) -> int:
             step_sec = 1.0 / args.sample_fps if args.sample_fps > 0 else 0.25
             if duration <= 0:
                 continue
-            print(f"\n=== {vid.name} ({duration:.1f}s, ~{int(duration / step_sec)} samples) ===")
+            src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            print(f"\n=== {vid.name} ({duration:.1f}s, {src_w}x{src_h}, "
+                  f"~{int(duration / step_sec)} samples) ===")
 
-            frame_log: List[Tuple[float, str, float, int, float]] = []
+            frame_log: List[Tuple[float, str, float, int, float, Optional[np.ndarray]]] = []
             t = 0.0
             n_solo_strict = 0
             n_solo_relaxed = 0
@@ -680,7 +746,7 @@ def cmd_spans(args: argparse.Namespace) -> int:
                 if not ok or frame is None:
                     t += step_sec
                     continue
-                lbl, sim, pcount, ofrac = label_frame(
+                lbl, sim, pcount, ofrac, tbbox = label_frame(
                     frame=frame,
                     app=app,
                     yolo=yolo,
@@ -689,8 +755,9 @@ def cmd_spans(args: argparse.Namespace) -> int:
                     min_face_size=args.min_face_size,
                     mode=args.mode,
                     max_other_person_area=args.max_other_person_area,
+                    reject_overlap=args.reject_overlap,
                 )
-                frame_log.append((t, lbl, sim, pcount, ofrac))
+                frame_log.append((t, lbl, sim, pcount, ofrac, tbbox))
                 n_total += 1
                 if lbl == LBL_SOLO_STRICT:
                     n_solo_strict += 1
@@ -718,12 +785,44 @@ def cmd_spans(args: argparse.Namespace) -> int:
                 stem = f"{subject}_{idx:03d}"
                 tdir = tier1_dir if s["tier"] == 1 else tier2_dir
                 if s["tier"] == 2 and args.mode != "relaxed":
-                    # in strict mode, tier2 is impossible by construction; defensive
                     continue
+
+                # crop-to-target: compute clamped, evenized crop window
+                crop_xywh: Optional[Tuple[int, int, int, int]] = None
+                crop_meta: Optional[Dict] = None
+                if args.crop_to_target and s.get("target_union_bbox") is not None and src_w > 0 and src_h > 0:
+                    ub = s["target_union_bbox"]
+                    x1, y1, x2, y2 = float(ub[0]), float(ub[1]), float(ub[2]), float(ub[3])
+                    bw = x2 - x1
+                    bh = y2 - y1
+                    mx = bw * (args.crop_margin / 100.0)
+                    my = bh * (args.crop_margin / 100.0)
+                    cx1 = max(0.0, x1 - mx)
+                    cy1 = max(0.0, y1 - my)
+                    cx2 = min(float(src_w), x2 + mx)
+                    cy2 = min(float(src_h), y2 + my)
+                    cw = evenize(int(cx2 - cx1))
+                    ch = evenize(int(cy2 - cy1))
+                    cx = evenize(int(cx1))
+                    cy = evenize(int(cy1))
+                    if cw < args.crop_min_dim or ch < args.crop_min_dim:
+                        print(f"  [crop-skip] {stem} target too small "
+                              f"({cw}x{ch} < {args.crop_min_dim}); falling back to full frame")
+                        n_crops_skipped_small += 1
+                    else:
+                        crop_xywh = (cx, cy, cw, ch)
+                        crop_meta = {"x": cx, "y": cy, "w": cw, "h": ch,
+                                     "source_w": src_w, "source_h": src_h,
+                                     "margin_pct": args.crop_margin}
+                        n_crops_applied += 1
+
                 out_video = tdir / f"{stem}.mp4"
                 if not extract_clip(ffmpeg, vid, s["start_sec"], s["end_sec"],
-                                    out_video, args.fps_target):
+                                    out_video, args.fps_target,
+                                    crop_xywh=crop_xywh):
                     global_counter[0] -= 1
+                    if crop_xywh is not None:
+                        n_crops_applied -= 1
                     print(f"[ffmpeg-fail] {stem} at {s['start_sec']:.2f}s")
                     continue
                 (tdir / f"{stem}.txt").write_text(subject, encoding="utf-8")
@@ -741,12 +840,17 @@ def cmd_spans(args: argparse.Namespace) -> int:
                     "sample_fps": args.sample_fps,
                     "match_threshold": args.match_threshold,
                     "max_other_person_area": args.max_other_person_area,
+                    "reject_overlap": args.reject_overlap,
+                    "crop": crop_meta,
                 }
                 (tdir / f"{stem}.json").write_text(json.dumps(meta, indent=2),
                                                    encoding="utf-8")
+                crop_str = (f"  crop=({crop_xywh[0]},{crop_xywh[1]},"
+                            f"{crop_xywh[2]}x{crop_xywh[3]})"
+                            if crop_xywh else "")
                 print(f"  kept tier{s['tier']} {stem}  "
                       f"[{s['start_sec']:.1f}-{s['end_sec']:.1f}s]  "
-                      f"sim_max={s['sim_max']:.3f}")
+                      f"sim_max={s['sim_max']:.3f}{crop_str}")
 
             per_video_stats.append({
                 "source": str(vid),
@@ -759,6 +863,10 @@ def cmd_spans(args: argparse.Namespace) -> int:
             # strip per-frame from spans before saving
             for s in spans:
                 s.pop("frames", None)
+                s.pop("target_bboxes", None)
+                # convert union bbox to list for JSON serializability
+                if s.get("target_union_bbox") is not None:
+                    s["target_union_bbox"] = [round(float(v), 1) for v in s["target_union_bbox"]]
                 s["labels"] = dict(s["labels"])
             all_spans.extend(spans)
         finally:
@@ -776,11 +884,17 @@ def cmd_spans(args: argparse.Namespace) -> int:
         "match_threshold": args.match_threshold,
         "min_face_size": args.min_face_size,
         "max_other_person_area": args.max_other_person_area,
+        "reject_overlap": args.reject_overlap,
+        "crop_to_target": args.crop_to_target,
+        "crop_margin_pct": args.crop_margin,
+        "crop_min_dim": args.crop_min_dim,
         "fps_target": args.fps_target,
         "videos_processed": len(videos),
         "total_clips_kept": global_counter[0],
         "tier1_count": sum(1 for s in all_spans if s["tier"] == 1),
         "tier2_count": sum(1 for s in all_spans if s["tier"] == 2),
+        "crops_applied": n_crops_applied,
+        "crops_skipped_too_small": n_crops_skipped_small,
         "per_video": per_video_stats,
         "elapsed_sec": round(time.time() - t0, 2),
     }
@@ -793,6 +907,12 @@ def cmd_spans(args: argparse.Namespace) -> int:
     print(f"  tier1: {summary['tier1_count']}  ->  {tier1_dir}")
     if args.mode == "relaxed":
         print(f"  tier2: {summary['tier2_count']}  ->  {tier2_dir}")
+    if args.crop_to_target:
+        print(f"  crops applied: {n_crops_applied}  "
+              f"skipped (too small): {n_crops_skipped_small}")
+    if args.reject_overlap:
+        print(f"  reject_overlap: ON (frames with target+co-star bbox overlap "
+              f"dropped to NOT_SOLO)")
     print(f"elapsed: {summary['elapsed_sec']}s")
     print(f"summary -> {output_dir / '_summary.json'}")
     return 0
@@ -873,6 +993,23 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ps.add_argument("--max-other-person-area", type=float, default=0.15,
                     help="Relaxed mode: max fraction of frame area occupied by "
                          "non-target persons. Default 0.15.")
+    ps.add_argument("--reject-overlap", action="store_true",
+                    help="Relaxed mode only: drop frames where target's person "
+                         "bbox overlaps any other person's bbox (IoU > 0). Treats "
+                         "'bodies touching' as unsalvageable. Default off.")
+    ps.add_argument("--crop-to-target", action="store_true",
+                    help="After span detection, crop each output clip to the "
+                         "union of target person bboxes across the span (with "
+                         "--crop-margin). Drops co-stars who are in a different "
+                         "spatial region of the frame; preserves natural "
+                         "background. Default off.")
+    ps.add_argument("--crop-margin", type=float, default=20.0,
+                    help="Crop mode: percentage of bbox dimensions added as "
+                         "margin around the target union bbox. Default 20.0.")
+    ps.add_argument("--crop-min-dim", type=int, default=256,
+                    help="Crop mode: if cropped width or height would be below "
+                         "this (px), skip crop for that span (fall back to full "
+                         "frame). Default 256.")
     ps.add_argument("--fps-target", type=int, default=24,
                     help="Output mp4 fps (default 24).")
     ps.set_defaults(func=cmd_spans)

@@ -1,13 +1,22 @@
 """
-extract_clips.py - LoRA Data Prep CLI core.
+extract_clips.py - LoRA Data Prep CLI core. v0.0.2.
 
-Pipeline:
-  source video -> PySceneDetect shot boundaries
-                -> 3-sec candidate slicing within each shot
-                -> OpenCV Laplacian-variance sharpness filter (5 frames per candidate)
-                -> InsightFace identity match vs reference set (or face-presence fallback)
-                -> ffmpeg cut to <subject>_NNN.mp4 + .txt caption + .json metadata
-  -> _summary.json with overall stats
+Two-phase workflow via subcommands:
+
+  faces   Phase 1: bootstrap a reference face set from the source itself.
+          Sample source videos, detect faces, cluster-dedupe, save top-N
+          distinct face crops to <output>/face_NNN.png. User manually
+          opens that folder and deletes all non-target faces.
+
+  spans   Phase 2: detect SOLO target spans across source videos.
+          Per sampled frame: YOLO person count + InsightFace identity match
+          vs. the (manually-culled) reference set. Run-length encode SOLO
+          frames into variable-length spans, tier-route into
+          tier1/ (strict solo target) and tier2/ (relaxed; minor co-star OK),
+          extract via ffmpeg with caption + metadata sidecars.
+
+Both phases share the IdentityMatcher (InsightFace buffalo_l, CPU or CUDA),
+ffmpeg detection chain, and sharpness scoring.
 
 See README.md / CONTEXT.md for full documentation.
 """
@@ -16,14 +25,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
+import time
 import traceback
 from collections import Counter
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2  # type: ignore
 import numpy as np  # type: ignore
@@ -36,6 +47,11 @@ HARDCODED_FFMPEG_FALLBACK = (
     r"C:/Users/danox/Documents/ComfyUI/.venv/Lib/site-packages/"
     r"imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe"
 )
+
+# YOLOv8 nano weights: ~6 MB auto-downloaded from Ultralytics on first use,
+# cached locally thereafter at ~/.config/Ultralytics/ or working dir.
+YOLO_MODEL_NAME = "yolov8n.pt"
+COCO_PERSON_CLASS = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -73,152 +89,95 @@ def laplacian_variance(frame_bgr: np.ndarray) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-def sample_frames(cap: cv2.VideoCapture, start_sec: float, end_sec: float,
-                  n: int = 5) -> List[np.ndarray]:
-    """Sample n evenly-spaced frames from [start_sec, end_sec)."""
-    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-    duration = max(end_sec - start_sec, 0.001)
-    timestamps = [start_sec + duration * (i + 0.5) / n for i in range(n)]
-    frames: List[np.ndarray] = []
-    for t in timestamps:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
-        ok, frame = cap.read()
-        if ok and frame is not None:
-            frames.append(frame)
-    return frames
+def iou(b1: np.ndarray, b2: np.ndarray) -> float:
+    """Intersection over union for two [x1, y1, x2, y2] boxes."""
+    x1 = max(b1[0], b2[0])
+    y1 = max(b1[1], b2[1])
+    x2 = min(b1[2], b2[2])
+    y2 = min(b1[3], b2[3])
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+    inter = float((x2 - x1) * (y2 - y1))
+    a1 = float((b1[2] - b1[0]) * (b1[3] - b1[1]))
+    a2 = float((b2[2] - b2[0]) * (b2[3] - b2[1]))
+    return inter / (a1 + a2 - inter + 1e-9)
 
 
 # --------------------------------------------------------------------------- #
-# Identity / face matching
+# InsightFace setup (shared between phases)
 # --------------------------------------------------------------------------- #
 
-class IdentityMatcher:
-    """InsightFace-backed identity matcher.
+_INSIGHT_APP = None  # module-level singleton; one-time init
 
-    If reference folder is provided, computes an averaged reference embedding
-    and exposes score_frames() to score candidate frames against it.
 
-    If reference folder is None/empty, falls back to face-presence-only mode
-    via OpenCV Haar cascade.
+def get_insightface():
+    """Return a configured InsightFace FaceAnalysis app (singleton).
+
+    Tries CUDAExecutionProvider first; falls back to CPU.
     """
+    global _INSIGHT_APP
+    if _INSIGHT_APP is not None:
+        return _INSIGHT_APP
 
-    def __init__(self, reference_folder: Optional[Path],
-                 min_face_size: int = 80):
-        self.min_face_size = min_face_size
-        self.reference_embedding: Optional[np.ndarray] = None
-        self._insight_app = None
-        self._haar = None
-        self._mode = "haar"  # or "insight"
+    from insightface.app import FaceAnalysis  # type: ignore
 
-        if reference_folder and reference_folder.exists():
-            refs = sorted([
-                p for p in reference_folder.iterdir()
-                if p.suffix.lower() in IMAGE_EXTS
-            ])
-            if refs:
-                self._init_insightface()
-                emb = self._build_reference_embedding(refs)
-                if emb is not None:
-                    self.reference_embedding = emb
-                    self._mode = "insight"
-                    print(f"[identity] InsightFace mode: averaged embedding "
-                          f"from {len(refs)} reference images")
-                    return
+    providers: List[str] = []
+    try:
+        import onnxruntime as ort  # type: ignore
 
-        # fallback
-        self._init_haar()
-        print("[identity] Face-presence-only fallback (OpenCV Haar)")
+        if "CUDAExecutionProvider" in ort.get_available_providers():
+            providers.append("CUDAExecutionProvider")
+    except Exception:
+        pass
+    providers.append("CPUExecutionProvider")
 
-    def _init_insightface(self) -> None:
-        if self._insight_app is not None:
-            return
-        from insightface.app import FaceAnalysis  # type: ignore
+    app = FaceAnalysis(name="buffalo_l", providers=providers)
+    app.prepare(ctx_id=0 if providers[0] == "CUDAExecutionProvider" else -1,
+                det_size=(640, 640))
+    _INSIGHT_APP = app
+    print(f"[insightface] providers: {providers}")
+    return _INSIGHT_APP
 
-        # CPU provider by default; v0.0.2 swaps to CUDA when onnxruntime-gpu lands.
-        self._insight_app = FaceAnalysis(
-            name="buffalo_l", providers=["CPUExecutionProvider"]
+
+def build_reference_embedding(reference_folder: Path,
+                              min_face_size: int = 40) -> Optional[np.ndarray]:
+    """Build a single averaged + re-normalized reference embedding from a
+    folder of face images (the manually-culled output of `faces` phase, or
+    the user's externally-supplied reference set).
+
+    Returns None if no faces could be extracted.
+    """
+    app = get_insightface()
+    embs: List[np.ndarray] = []
+    images = sorted([
+        p for p in reference_folder.iterdir()
+        if p.suffix.lower() in IMAGE_EXTS
+    ])
+    for p in images:
+        img = cv2.imread(str(p))
+        if img is None:
+            continue
+        faces = app.get(img)
+        if not faces:
+            continue
+        # pick largest face per image
+        faces.sort(
+            key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
+            reverse=True,
         )
-        self._insight_app.prepare(ctx_id=-1, det_size=(640, 640))
+        f0 = faces[0]
+        w = f0.bbox[2] - f0.bbox[0]
+        h = f0.bbox[3] - f0.bbox[1]
+        if min(w, h) < min_face_size:
+            continue
+        embs.append(f0.normed_embedding)
 
-    def _init_haar(self) -> None:
-        cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
-        self._haar = cv2.CascadeClassifier(str(cascade_path))
-
-    def _build_reference_embedding(self, refs: List[Path]) -> Optional[np.ndarray]:
-        embs: List[np.ndarray] = []
-        for p in refs:
-            img = cv2.imread(str(p))
-            if img is None:
-                continue
-            faces = self._insight_app.get(img)
-            if not faces:
-                continue
-            # pick largest face by bbox area
-            faces.sort(
-                key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
-                reverse=True,
-            )
-            embs.append(faces[0].normed_embedding)
-        if not embs:
-            return None
-        avg = np.mean(np.stack(embs, axis=0), axis=0)
-        # re-normalize
-        norm = np.linalg.norm(avg) + 1e-9
-        return avg / norm
-
-    def score_frames(self, frames: List[np.ndarray]) -> Tuple[float, int]:
-        """Return (max_similarity_or_zero, frames_with_face).
-
-        In InsightFace mode, max_similarity is across all detected faces in
-        all frames. In Haar mode, max_similarity is always 0.0 (not meaningful)
-        and the caller relies on frames_with_face only.
-        """
-        if self._mode == "insight":
-            assert self.reference_embedding is not None
-            max_sim = 0.0
-            with_face = 0
-            for frame in frames:
-                faces = self._insight_app.get(frame)
-                if not faces:
-                    continue
-                with_face += 1
-                for f in faces:
-                    w = f.bbox[2] - f.bbox[0]
-                    h = f.bbox[3] - f.bbox[1]
-                    if min(w, h) < self.min_face_size:
-                        continue
-                    sim = float(np.dot(f.normed_embedding, self.reference_embedding))
-                    if sim > max_sim:
-                        max_sim = sim
-            return max_sim, with_face
-
-        # Haar fallback
-        with_face = 0
-        for frame in frames:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            faces = self._haar.detectMultiScale(
-                gray, scaleFactor=1.1, minNeighbors=5,
-                minSize=(self.min_face_size, self.min_face_size),
-            )
-            if len(faces) > 0:
-                with_face += 1
-        return 0.0, with_face
-
-    @property
-    def mode(self) -> str:
-        return self._mode
-
-
-# --------------------------------------------------------------------------- #
-# Scene detection
-# --------------------------------------------------------------------------- #
-
-def detect_shots(video_path: Path) -> List[Tuple[float, float]]:
-    """Return list of (start_sec, end_sec) shot ranges."""
-    from scenedetect import detect, ContentDetector  # type: ignore
-
-    scenes = detect(str(video_path), ContentDetector())
-    return [(s.get_seconds(), e.get_seconds()) for s, e in scenes]
+    if not embs:
+        return None
+    avg = np.mean(np.stack(embs, axis=0), axis=0)
+    norm = np.linalg.norm(avg) + 1e-9
+    print(f"[reference] built from {len(embs)} image(s) in {reference_folder}")
+    return avg / norm
 
 
 # --------------------------------------------------------------------------- #
@@ -228,6 +187,9 @@ def detect_shots(video_path: Path) -> List[Tuple[float, float]]:
 def extract_clip(ffmpeg: str, source: Path, start_sec: float, end_sec: float,
                  out_path: Path, fps: int) -> bool:
     duration = end_sec - start_sec
+    if duration <= 0:
+        return False
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         ffmpeg, "-y",
         "-ss", f"{start_sec:.3f}",
@@ -252,191 +214,409 @@ def extract_clip(ffmpeg: str, source: Path, start_sec: float, end_sec: float,
 
 
 # --------------------------------------------------------------------------- #
-# Per-video processing
+# PHASE 1: Face crop extraction with cluster-dedupe
 # --------------------------------------------------------------------------- #
 
-def process_video(video_path: Path, output_dir: Path, subject: str,
-                  matcher: IdentityMatcher, ffmpeg: str,
-                  clip_duration: float, min_scene: float,
-                  max_clips: int, min_sharpness: float,
-                  match_threshold: float, fps_target: int,
-                  global_counter: List[int]) -> dict:
-    """Process a single source video. Returns stats dict."""
-    print(f"\n=== {video_path.name} ===")
-    stats = {
-        "source": str(video_path),
-        "kept": 0,
-        "dropped_too_short": 0,
-        "dropped_blurry": 0,
-        "dropped_no_face": 0,
-        "dropped_low_match": 0,
-        "dropped_ffmpeg": 0,
-        "shots": 0,
-    }
-    try:
-        shots = detect_shots(video_path)
-    except Exception as e:
-        print(f"[scenedetect] error: {e}")
-        stats["error"] = str(e)
-        return stats
+OVERSAMPLE_FACTOR = 5  # extract 5x budget then cluster down to budget
 
-    stats["shots"] = len(shots)
-    print(f"[scenedetect] {len(shots)} shots")
 
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        print(f"[opencv] failed to open {video_path}")
-        stats["error"] = "opencv_open_failed"
-        return stats
+def crop_face_with_margin(frame: np.ndarray, bbox: np.ndarray,
+                          margin: float = 0.3) -> np.ndarray:
+    """Crop a face region from frame with N% margin around bbox.
+    bbox = [x1, y1, x2, y2] floats."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = bbox.astype(int)
+    bw = x2 - x1
+    bh = y2 - y1
+    mx = int(bw * margin)
+    my = int(bh * margin)
+    x1m = max(0, x1 - mx)
+    y1m = max(0, y1 - my)
+    x2m = min(w, x2 + mx)
+    y2m = min(h, y2 + my)
+    return frame[y1m:y2m, x1m:x2m].copy()
 
-    kept_for_this_video = 0
-    try:
-        for shot_idx, (shot_start, shot_end) in enumerate(shots):
-            shot_len = shot_end - shot_start
-            if shot_len < min_scene:
+
+def collect_face_candidates(videos: List[Path], sample_rate: float,
+                            per_video_cap: int,
+                            min_face_size: int) -> List[Dict]:
+    """Sample frames across all source videos; detect faces; return a list of
+    candidate dicts:
+        {"embedding": np.ndarray (512,),
+         "crop": np.ndarray BGR,
+         "sharpness": float,
+         "source": str,
+         "frame_time": float}
+    """
+    app = get_insightface()
+    candidates: List[Dict] = []
+
+    for vid in videos:
+        cap = cv2.VideoCapture(str(vid))
+        if not cap.isOpened():
+            print(f"[faces] could not open {vid.name}")
+            continue
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+            n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            duration = n_frames / fps if fps > 0 else 0.0
+            if duration <= 0:
                 continue
 
-            n_candidates = int(shot_len // clip_duration)
-            if n_candidates <= 0:
-                stats["dropped_too_short"] += 1
-                continue
-
-            for k in range(n_candidates):
-                if kept_for_this_video >= max_clips:
+            step_sec = 1.0 / sample_rate if sample_rate > 0 else 0.5
+            cap_count_before = len(candidates)
+            t = 0.0
+            while t < duration:
+                if len(candidates) - cap_count_before >= per_video_cap:
                     break
-
-                cand_start = shot_start + k * clip_duration
-                cand_end = cand_start + clip_duration
-
-                frames = sample_frames(cap, cand_start, cand_end, n=5)
-                if not frames:
-                    stats["dropped_too_short"] += 1
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    t += step_sec
                     continue
-
-                sharpness = float(np.mean([laplacian_variance(f) for f in frames]))
-                if sharpness < min_sharpness:
-                    stats["dropped_blurry"] += 1
-                    continue
-
-                max_sim, with_face = matcher.score_frames(frames)
-
-                if matcher.mode == "insight":
-                    if max_sim < match_threshold:
-                        stats["dropped_low_match"] += 1
+                faces = app.get(frame)
+                for f in faces:
+                    bw = f.bbox[2] - f.bbox[0]
+                    bh = f.bbox[3] - f.bbox[1]
+                    if min(bw, bh) < min_face_size:
                         continue
-                else:
-                    # Haar: need >=2 of 5 frames to have any face
-                    if with_face < 2:
-                        stats["dropped_no_face"] += 1
+                    crop = crop_face_with_margin(frame, f.bbox)
+                    if crop.size == 0:
                         continue
+                    sharp = laplacian_variance(crop)
+                    candidates.append({
+                        "embedding": f.normed_embedding.copy(),
+                        "crop": crop,
+                        "sharpness": float(sharp),
+                        "source": str(vid),
+                        "frame_time": float(t),
+                    })
+                    if len(candidates) - cap_count_before >= per_video_cap:
+                        break
+                t += step_sec
+            kept_here = len(candidates) - cap_count_before
+            print(f"[faces] {vid.name}: collected {kept_here} face candidates")
+        finally:
+            cap.release()
 
-                global_counter[0] += 1
-                idx = global_counter[0]
-                stem = f"{subject}_{idx:03d}"
-                clip_path = output_dir / f"{stem}.mp4"
-                if not extract_clip(ffmpeg, video_path, cand_start, cand_end,
-                                    clip_path, fps_target):
-                    stats["dropped_ffmpeg"] += 1
-                    global_counter[0] -= 1  # roll back; no clip written
-                    continue
-
-                # caption stub
-                (output_dir / f"{stem}.txt").write_text(subject, encoding="utf-8")
-
-                # metadata sidecar
-                meta = {
-                    "source": str(video_path),
-                    "start_sec": round(cand_start, 3),
-                    "end_sec": round(cand_end, 3),
-                    "duration_sec": round(clip_duration, 3),
-                    "sharpness_mean": round(sharpness, 2),
-                    "face_match_score": round(max_sim, 4) if matcher.mode == "insight" else None,
-                    "frames_with_face": with_face,
-                    "shot_idx": shot_idx,
-                    "subject": subject,
-                    "matcher_mode": matcher.mode,
-                }
-                (output_dir / f"{stem}.json").write_text(
-                    json.dumps(meta, indent=2), encoding="utf-8"
-                )
-                kept_for_this_video += 1
-                stats["kept"] += 1
-                score_str = f"match={max_sim:.3f}" if matcher.mode == "insight" else f"faces={with_face}"
-                print(f"  kept {stem}  (sharp={sharpness:.1f}, {score_str}, shot={shot_idx})")
-
-            if kept_for_this_video >= max_clips:
-                print(f"  cap reached ({max_clips})")
-                break
-    finally:
-        cap.release()
-
-    print(f"[{video_path.name}] kept={stats['kept']} "
-          f"blurry={stats['dropped_blurry']} "
-          f"no_face={stats['dropped_no_face']} "
-          f"low_match={stats['dropped_low_match']} "
-          f"ffmpeg_fail={stats['dropped_ffmpeg']}")
-    return stats
+    return candidates
 
 
-# --------------------------------------------------------------------------- #
-# CLI entrypoint
-# --------------------------------------------------------------------------- #
+def cluster_candidates(candidates: List[Dict],
+                       max_keep: int,
+                       eps: float = 0.4) -> List[Dict]:
+    """DBSCAN-cluster candidates by embedding cosine distance; return one
+    representative per cluster (the sharpest crop), up to `max_keep`.
 
-def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(
-        description="Cut long source videos into Wan 2.2 LoRA training-ready snippets."
-    )
-    p.add_argument("--source", required=True, type=Path,
-                   help="Folder of source videos (mp4/mkv/avi/mov/webm/wmv).")
-    p.add_argument("--output", required=True, type=Path,
-                   help="Folder for extracted clips + sidecars.")
-    p.add_argument("--subject", required=True, type=str,
-                   help="Subject name; used as filename prefix + caption stub.")
-    p.add_argument("--references", type=Path, default=None,
-                   help="Folder of reference images for InsightFace identity match. "
-                        "If omitted, falls back to face-presence-only.")
-    p.add_argument("--clip-duration", type=float, default=3.0,
-                   help="Seconds per snippet (default 3.0).")
-    p.add_argument("--min-scene", type=float, default=2.0,
-                   help="Minimum shot length to consider (default 2.0).")
-    p.add_argument("--max-clips", type=int, default=30,
-                   help="Max clips kept per source video (default 30).")
-    p.add_argument("--min-sharpness", type=float, default=50.0,
-                   help="Min mean Laplacian variance to keep (default 50.0).")
-    p.add_argument("--min-face-size", type=int, default=80,
-                   help="Min face bbox edge in px (default 80).")
-    p.add_argument("--match-threshold", type=float, default=0.4,
-                   help="Min cosine similarity to reference embedding (default 0.4).")
-    p.add_argument("--fps-target", type=int, default=24,
-                   help="Output fps (default 24).")
-    return p.parse_args(argv)
+    eps=0.4 is roughly the InsightFace "same person" boundary.
+    """
+    if not candidates:
+        return []
+
+    from sklearn.cluster import DBSCAN  # type: ignore
+
+    embeddings = np.stack([c["embedding"] for c in candidates])
+    db = DBSCAN(eps=eps, min_samples=1, metric="cosine").fit(embeddings)
+    labels = db.labels_
+
+    # group candidates by cluster label
+    clusters: Dict[int, List[int]] = {}
+    for i, lbl in enumerate(labels):
+        clusters.setdefault(int(lbl), []).append(i)
+
+    # representative per cluster = sharpest crop
+    reps: List[Dict] = []
+    for lbl, idxs in clusters.items():
+        idxs.sort(key=lambda i: candidates[i]["sharpness"], reverse=True)
+        rep = candidates[idxs[0]]
+        rep["cluster_size"] = len(idxs)
+        rep["cluster_label"] = lbl
+        reps.append(rep)
+
+    # sort by cluster size desc then sharpness desc; keep top max_keep
+    reps.sort(key=lambda r: (r["cluster_size"], r["sharpness"]), reverse=True)
+    print(f"[faces] {len(candidates)} candidates -> {len(reps)} clusters; "
+          f"keeping top {min(max_keep, len(reps))}")
+    return reps[:max_keep]
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    args = parse_args(argv)
+def naive_diversity_sample(candidates: List[Dict],
+                           max_keep: int) -> List[Dict]:
+    """Round-robin across source videos, sharpest-first within each video.
+    Used when clustering is disabled."""
+    if not candidates:
+        return []
+    by_source: Dict[str, List[Dict]] = {}
+    for c in candidates:
+        by_source.setdefault(c["source"], []).append(c)
+    for src in by_source:
+        by_source[src].sort(key=lambda c: c["sharpness"], reverse=True)
 
+    kept: List[Dict] = []
+    sources = list(by_source.keys())
+    idx = {s: 0 for s in sources}
+    while len(kept) < max_keep:
+        progress = False
+        for s in sources:
+            if idx[s] < len(by_source[s]) and len(kept) < max_keep:
+                kept.append(by_source[s][idx[s]])
+                idx[s] += 1
+                progress = True
+        if not progress:
+            break
+    return kept
+
+
+def cmd_faces(args: argparse.Namespace) -> int:
+    """Phase 1: extract face crops with cluster-dedupe."""
     source_dir: Path = args.source
     output_dir: Path = args.output
-    subject: str = args.subject
-
     if not source_dir.exists():
         print(f"[error] source folder not found: {source_dir}", file=sys.stderr)
         return 2
     output_dir.mkdir(parents=True, exist_ok=True)
 
     videos = sorted([
-        p for p in source_dir.iterdir()
-        if p.suffix.lower() in VIDEO_EXTS
+        p for p in source_dir.iterdir() if p.suffix.lower() in VIDEO_EXTS
     ])
     if not videos:
         print(f"[error] no videos in {source_dir} (extensions: {sorted(VIDEO_EXTS)})",
               file=sys.stderr)
         return 2
 
+    count: int = args.count
+    per_video_cap: int = (args.per_video_cap
+                          if args.per_video_cap is not None
+                          else max(1, math.ceil((count * OVERSAMPLE_FACTOR) / len(videos))))
+    sample_rate: float = args.sample_rate
+    min_face_size: int = args.min_face_size
+    do_cluster: bool = not args.no_cluster
+
     print(f"[setup] source: {source_dir}")
     print(f"[setup] output: {output_dir}")
-    print(f"[setup] subject: {subject}")
     print(f"[setup] {len(videos)} source video(s)")
+    print(f"[setup] count budget: {count}  per-video cap: {per_video_cap}  "
+          f"sample rate: {sample_rate} Hz  min face px: {min_face_size}  "
+          f"cluster: {do_cluster}")
+
+    t0 = time.time()
+    candidates = collect_face_candidates(
+        videos=videos,
+        sample_rate=sample_rate,
+        per_video_cap=per_video_cap,
+        min_face_size=min_face_size,
+    )
+    print(f"[faces] collected {len(candidates)} total face candidates "
+          f"in {time.time() - t0:.1f}s")
+
+    if not candidates:
+        print("[faces] no faces detected anywhere; nothing to save", file=sys.stderr)
+        return 4
+
+    if do_cluster:
+        kept = cluster_candidates(candidates, max_keep=count, eps=0.4)
+    else:
+        kept = naive_diversity_sample(candidates, max_keep=count)
+
+    # write face_NNN.png files
+    per_video_stats: Counter = Counter()
+    for i, rep in enumerate(kept, start=1):
+        out_path = output_dir / f"face_{i:03d}.png"
+        cv2.imwrite(str(out_path), rep["crop"])
+        per_video_stats[Path(rep["source"]).name] += 1
+
+    log = {
+        "subject_hint": "faces extracted; user culls in this folder before phase 2",
+        "n_videos": len(videos),
+        "n_face_candidates": len(candidates),
+        "n_clusters_or_groups": len(kept),
+        "n_saved": len(kept),
+        "cluster_dedupe": do_cluster,
+        "sample_rate_hz": sample_rate,
+        "per_video_cap": per_video_cap,
+        "min_face_size_px": min_face_size,
+        "per_video_breakdown": dict(per_video_stats),
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+    (output_dir / "_extraction_log.json").write_text(
+        json.dumps(log, indent=2), encoding="utf-8"
+    )
+    print(f"\n=== PHASE 1 DONE ===")
+    print(f"saved:    {len(kept)} face crops -> {output_dir}")
+    print(f"per source video:")
+    for k, v in per_video_stats.most_common():
+        print(f"  {k}: {v}")
+    print(f"\nNEXT: open {output_dir} in File Explorer, delete every face that "
+          f"is NOT the target subject. Then run the `spans` subcommand.")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# PHASE 2: SOLO span detection
+# --------------------------------------------------------------------------- #
+
+# Frame labels
+LBL_NOT_SOLO = "NOT_SOLO"
+LBL_SOLO_STRICT = "SOLO_STRICT"
+LBL_SOLO_RELAXED = "SOLO_RELAXED"
+
+
+def label_frame(frame: np.ndarray, app, yolo,
+                reference_embedding: np.ndarray,
+                match_threshold: float,
+                min_face_size: int,
+                mode: str,
+                max_other_person_area: float) -> Tuple[str, float, int, float]:
+    """Return (label, best_match_sim, person_count, other_person_area_frac)."""
+    h, w = frame.shape[:2]
+    frame_area = float(h * w)
+
+    # YOLO: person boxes
+    results = yolo(frame, classes=[COCO_PERSON_CLASS], verbose=False)
+    persons = []
+    if results and len(results) > 0 and results[0].boxes is not None:
+        for b in results[0].boxes:
+            xyxy = b.xyxy[0].cpu().numpy()
+            persons.append(xyxy)  # [x1, y1, x2, y2]
+    person_count = len(persons)
+
+    # InsightFace: faces + best match
+    faces = app.get(frame)
+    if not faces:
+        return LBL_NOT_SOLO, 0.0, person_count, 0.0
+
+    # find best matching face
+    best_sim = 0.0
+    best_face = None
+    for f in faces:
+        bw = f.bbox[2] - f.bbox[0]
+        bh = f.bbox[3] - f.bbox[1]
+        if min(bw, bh) < min_face_size:
+            continue
+        sim = float(np.dot(f.normed_embedding, reference_embedding))
+        if sim > best_sim:
+            best_sim = sim
+            best_face = f
+
+    if best_face is None or best_sim < match_threshold:
+        return LBL_NOT_SOLO, best_sim, person_count, 0.0
+
+    # Strict: exactly 1 person and that person matches
+    if person_count == 1:
+        return LBL_SOLO_STRICT, best_sim, person_count, 0.0
+
+    # Multi-person: only relaxed mode can keep
+    if mode != "relaxed":
+        return LBL_NOT_SOLO, best_sim, person_count, 0.0
+
+    # identify which person box contains the target's face (best IoU)
+    if persons:
+        ious = [iou(np.array(best_face.bbox), np.array(p)) for p in persons]
+        target_idx = int(np.argmax(ious))
+    else:
+        target_idx = -1
+
+    other_area_total = 0.0
+    for i, p in enumerate(persons):
+        if i == target_idx:
+            continue
+        other_area_total += (p[2] - p[0]) * (p[3] - p[1])
+    other_frac = float(other_area_total / frame_area) if frame_area > 0 else 0.0
+
+    if other_frac < max_other_person_area:
+        return LBL_SOLO_RELAXED, best_sim, person_count, other_frac
+    return LBL_NOT_SOLO, best_sim, person_count, other_frac
+
+
+def run_length_encode_spans(frame_log: List[Tuple[float, str, float, int, float]],
+                            sample_fps: float,
+                            min_span_sec: float,
+                            max_gap_sec: float) -> List[Dict]:
+    """Convert a sequential frame log into span dicts.
+
+    frame_log entries: (frame_time, label, sim, person_count, other_frac)
+
+    A span is a maximal run of SOLO_STRICT or SOLO_RELAXED frames, allowing
+    up to max_gap_sec contiguous NOT_SOLO frames internally (the gap is
+    "swallowed" rather than breaking the span).
+    """
+    spans: List[Dict] = []
+    cur: Optional[Dict] = None
+    gap_count = 0
+    max_gap_frames = max_gap_sec * sample_fps
+
+    for entry in frame_log:
+        t, lbl, sim, pcount, ofrac = entry
+        is_solo = (lbl == LBL_SOLO_STRICT or lbl == LBL_SOLO_RELAXED)
+        if is_solo:
+            if cur is None:
+                cur = {
+                    "start_sec": t,
+                    "end_sec": t,
+                    "frames": [entry],
+                    "labels": Counter({lbl: 1}),
+                    "sim_max": sim,
+                    "sim_mean_n": 1,
+                    "sim_mean_sum": sim,
+                }
+            else:
+                cur["end_sec"] = t
+                cur["frames"].append(entry)
+                cur["labels"][lbl] += 1
+                cur["sim_max"] = max(cur["sim_max"], sim)
+                cur["sim_mean_n"] += 1
+                cur["sim_mean_sum"] += sim
+                gap_count = 0
+        else:
+            if cur is not None:
+                gap_count += 1
+                if gap_count > max_gap_frames:
+                    # finalize span
+                    if (cur["end_sec"] - cur["start_sec"]) >= min_span_sec:
+                        spans.append(cur)
+                    cur = None
+                    gap_count = 0
+
+    if cur is not None and (cur["end_sec"] - cur["start_sec"]) >= min_span_sec:
+        spans.append(cur)
+
+    # tier classification: tier1 if all frames in span are STRICT; else tier2
+    for s in spans:
+        s["tier"] = 1 if s["labels"].get(LBL_SOLO_RELAXED, 0) == 0 else 2
+        s["sim_mean"] = (s["sim_mean_sum"] / s["sim_mean_n"]) if s["sim_mean_n"] > 0 else 0.0
+        # frames are big; strip before serialization
+        s.pop("sim_mean_sum", None)
+        s.pop("sim_mean_n", None)
+
+    return spans
+
+
+def cmd_spans(args: argparse.Namespace) -> int:
+    """Phase 2: SOLO span detection + ffmpeg cuts."""
+    source_dir: Path = args.source
+    output_dir: Path = args.output
+    references_dir: Path = args.references
+    subject: str = args.subject
+
+    if not source_dir.exists():
+        print(f"[error] source folder not found: {source_dir}", file=sys.stderr)
+        return 2
+    if not references_dir.exists():
+        print(f"[error] references folder not found: {references_dir}", file=sys.stderr)
+        return 2
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tier1_dir = output_dir / "tier1"
+    tier2_dir = output_dir / "tier2"
+    tier1_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == "relaxed":
+        tier2_dir.mkdir(parents=True, exist_ok=True)
+
+    videos = sorted([
+        p for p in source_dir.iterdir() if p.suffix.lower() in VIDEO_EXTS
+    ])
+    if not videos:
+        print(f"[error] no videos in {source_dir}", file=sys.stderr)
+        return 2
 
     try:
         ffmpeg = find_ffmpeg()
@@ -444,70 +624,270 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[error] {e}", file=sys.stderr)
         return 3
     print(f"[setup] ffmpeg: {ffmpeg}")
+    print(f"[setup] source: {source_dir}")
+    print(f"[setup] output: {output_dir}")
+    print(f"[setup] references: {references_dir}")
+    print(f"[setup] subject: {subject}")
+    print(f"[setup] mode: {args.mode}  sample fps: {args.sample_fps}  "
+          f"min span: {args.min_span_sec}s  max gap: {args.max_gap_sec}s  "
+          f"match >= {args.match_threshold}")
+    if args.mode == "relaxed":
+        print(f"[setup] max other-person area frac: {args.max_other_person_area}")
 
-    matcher = IdentityMatcher(
-        reference_folder=args.references,
-        min_face_size=args.min_face_size,
-    )
+    # reference embedding
+    ref = build_reference_embedding(references_dir,
+                                    min_face_size=max(40, args.min_face_size // 2))
+    if ref is None:
+        print(f"[error] no usable reference faces in {references_dir}", file=sys.stderr)
+        return 4
 
+    # YOLO
+    print(f"[yolo] loading {YOLO_MODEL_NAME}...")
+    from ultralytics import YOLO  # type: ignore
+
+    yolo = YOLO(YOLO_MODEL_NAME)
+    print(f"[yolo] device: {getattr(yolo, 'device', 'unknown')}")
+
+    app = get_insightface()
+
+    all_spans: List[Dict] = []
     global_counter = [0]
-    all_stats: List[dict] = []
-    for vid in videos:
-        try:
-            stats = process_video(
-                video_path=vid,
-                output_dir=output_dir,
-                subject=subject,
-                matcher=matcher,
-                ffmpeg=ffmpeg,
-                clip_duration=args.clip_duration,
-                min_scene=args.min_scene,
-                max_clips=args.max_clips,
-                min_sharpness=args.min_sharpness,
-                match_threshold=args.match_threshold,
-                fps_target=args.fps_target,
-                global_counter=global_counter,
-            )
-            all_stats.append(stats)
-        except Exception as e:
-            print(f"[error] {vid.name}: {e}")
-            traceback.print_exc()
-            all_stats.append({"source": str(vid), "error": str(e)})
+    per_video_stats: List[Dict] = []
 
-    # roll-up
-    totals: Counter = Counter()
-    for s in all_stats:
-        for k, v in s.items():
-            if isinstance(v, int):
-                totals[k] += v
+    t0 = time.time()
+    for vid in videos:
+        cap = cv2.VideoCapture(str(vid))
+        if not cap.isOpened():
+            print(f"[spans] could not open {vid.name}")
+            continue
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+            n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            duration = n_frames / fps if fps > 0 else 0.0
+            step_sec = 1.0 / args.sample_fps if args.sample_fps > 0 else 0.25
+            if duration <= 0:
+                continue
+            print(f"\n=== {vid.name} ({duration:.1f}s, ~{int(duration / step_sec)} samples) ===")
+
+            frame_log: List[Tuple[float, str, float, int, float]] = []
+            t = 0.0
+            n_solo_strict = 0
+            n_solo_relaxed = 0
+            n_total = 0
+            while t < duration:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    t += step_sec
+                    continue
+                lbl, sim, pcount, ofrac = label_frame(
+                    frame=frame,
+                    app=app,
+                    yolo=yolo,
+                    reference_embedding=ref,
+                    match_threshold=args.match_threshold,
+                    min_face_size=args.min_face_size,
+                    mode=args.mode,
+                    max_other_person_area=args.max_other_person_area,
+                )
+                frame_log.append((t, lbl, sim, pcount, ofrac))
+                n_total += 1
+                if lbl == LBL_SOLO_STRICT:
+                    n_solo_strict += 1
+                elif lbl == LBL_SOLO_RELAXED:
+                    n_solo_relaxed += 1
+                t += step_sec
+
+            print(f"[{vid.name}] frames analyzed: {n_total}  "
+                  f"solo_strict: {n_solo_strict}  solo_relaxed: {n_solo_relaxed}")
+
+            spans = run_length_encode_spans(
+                frame_log=frame_log,
+                sample_fps=args.sample_fps,
+                min_span_sec=args.min_span_sec,
+                max_gap_sec=args.max_gap_sec,
+            )
+            print(f"[{vid.name}] spans found: "
+                  f"tier1={sum(1 for s in spans if s['tier'] == 1)}  "
+                  f"tier2={sum(1 for s in spans if s['tier'] == 2)}")
+
+            for s in spans:
+                s["source"] = str(vid)
+                global_counter[0] += 1
+                idx = global_counter[0]
+                stem = f"{subject}_{idx:03d}"
+                tdir = tier1_dir if s["tier"] == 1 else tier2_dir
+                if s["tier"] == 2 and args.mode != "relaxed":
+                    # in strict mode, tier2 is impossible by construction; defensive
+                    continue
+                out_video = tdir / f"{stem}.mp4"
+                if not extract_clip(ffmpeg, vid, s["start_sec"], s["end_sec"],
+                                    out_video, args.fps_target):
+                    global_counter[0] -= 1
+                    print(f"[ffmpeg-fail] {stem} at {s['start_sec']:.2f}s")
+                    continue
+                (tdir / f"{stem}.txt").write_text(subject, encoding="utf-8")
+                meta = {
+                    "subject": subject,
+                    "tier": s["tier"],
+                    "source": str(vid),
+                    "start_sec": round(s["start_sec"], 3),
+                    "end_sec": round(s["end_sec"], 3),
+                    "duration_sec": round(s["end_sec"] - s["start_sec"], 3),
+                    "labels": dict(s["labels"]),
+                    "sim_max": round(s["sim_max"], 4),
+                    "sim_mean": round(s["sim_mean"], 4),
+                    "mode": args.mode,
+                    "sample_fps": args.sample_fps,
+                    "match_threshold": args.match_threshold,
+                    "max_other_person_area": args.max_other_person_area,
+                }
+                (tdir / f"{stem}.json").write_text(json.dumps(meta, indent=2),
+                                                   encoding="utf-8")
+                print(f"  kept tier{s['tier']} {stem}  "
+                      f"[{s['start_sec']:.1f}-{s['end_sec']:.1f}s]  "
+                      f"sim_max={s['sim_max']:.3f}")
+
+            per_video_stats.append({
+                "source": str(vid),
+                "frames_analyzed": n_total,
+                "solo_strict_frames": n_solo_strict,
+                "solo_relaxed_frames": n_solo_relaxed,
+                "tier1_spans": sum(1 for s in spans if s["tier"] == 1),
+                "tier2_spans": sum(1 for s in spans if s["tier"] == 2),
+            })
+            # strip per-frame from spans before saving
+            for s in spans:
+                s.pop("frames", None)
+                s["labels"] = dict(s["labels"])
+            all_spans.extend(spans)
+        finally:
+            cap.release()
 
     summary = {
         "subject": subject,
         "source_dir": str(source_dir),
         "output_dir": str(output_dir),
-        "matcher_mode": matcher.mode,
-        "match_threshold": args.match_threshold if matcher.mode == "insight" else None,
-        "min_sharpness": args.min_sharpness,
-        "clip_duration_sec": args.clip_duration,
+        "references_dir": str(references_dir),
+        "mode": args.mode,
+        "sample_fps": args.sample_fps,
+        "min_span_sec": args.min_span_sec,
+        "max_gap_sec": args.max_gap_sec,
+        "match_threshold": args.match_threshold,
+        "min_face_size": args.min_face_size,
+        "max_other_person_area": args.max_other_person_area,
         "fps_target": args.fps_target,
         "videos_processed": len(videos),
-        "total_kept": totals["kept"],
-        "totals": dict(totals),
-        "per_video": all_stats,
+        "total_clips_kept": global_counter[0],
+        "tier1_count": sum(1 for s in all_spans if s["tier"] == 1),
+        "tier2_count": sum(1 for s in all_spans if s["tier"] == 2),
+        "per_video": per_video_stats,
+        "elapsed_sec": round(time.time() - t0, 2),
     }
     (output_dir / "_summary.json").write_text(
         json.dumps(summary, indent=2), encoding="utf-8"
     )
 
-    print("\n=== SUMMARY ===")
-    print(f"videos:       {len(videos)}")
-    print(f"total kept:   {totals['kept']}")
-    print(f"blurry:       {totals['dropped_blurry']}")
-    print(f"no face:      {totals['dropped_no_face']}")
-    print(f"low match:    {totals['dropped_low_match']}")
-    print(f"ffmpeg fail:  {totals['dropped_ffmpeg']}")
+    print("\n=== PHASE 2 DONE ===")
+    print(f"total clips: {global_counter[0]}")
+    print(f"  tier1: {summary['tier1_count']}  ->  {tier1_dir}")
+    if args.mode == "relaxed":
+        print(f"  tier2: {summary['tier2_count']}  ->  {tier2_dir}")
+    print(f"elapsed: {summary['elapsed_sec']}s")
     print(f"summary -> {output_dir / '_summary.json'}")
     return 0
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="LoRA Data Prep v0.0.2 — two-phase pipeline: bootstrap face "
+                    "reference set from source, then detect SOLO target spans."
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # --- faces subcommand
+    pf = sub.add_parser(
+        "faces",
+        help="Phase 1: extract clustered face crops from source videos.",
+        description="Sample source videos, detect faces (InsightFace), "
+                    "cluster-dedupe by embedding similarity (DBSCAN cosine), "
+                    "save top-N distinct face crops. User then manually deletes "
+                    "all non-target faces before running `spans`.",
+    )
+    pf.add_argument("--source", required=True, type=Path,
+                    help="Folder of source videos (mp4/mkv/avi/mov/webm/wmv).")
+    pf.add_argument("--output", required=True, type=Path,
+                    help="Folder where face_NNN.png crops are written.")
+    pf.add_argument("--count", type=int, default=100,
+                    help="Total budget of face crops to save (default 100).")
+    pf.add_argument("--per-video-cap", type=int, default=None,
+                    help="Max face candidates per source video before clustering. "
+                         "Default = ceil(count * 5 / n_videos).")
+    pf.add_argument("--sample-rate", type=float, default=2.0,
+                    help="Frames sampled per second of source (default 2.0).")
+    pf.add_argument("--min-face-size", type=int, default=80,
+                    help="Min face bbox edge in px (default 80).")
+    pf.add_argument("--no-cluster", action="store_true",
+                    help="Disable DBSCAN clustering; round-robin source-diverse "
+                         "sample instead. Default is to cluster.")
+    pf.set_defaults(func=cmd_faces)
+
+    # --- spans subcommand
+    ps = sub.add_parser(
+        "spans",
+        help="Phase 2: detect SOLO target spans + ffmpeg extract.",
+        description="Per sampled frame: YOLO person detection + InsightFace "
+                    "match vs the references folder (= manually-culled faces). "
+                    "Run-length encode SOLO target frames into spans, route "
+                    "tier1/tier2, extract via ffmpeg with caption + metadata.",
+    )
+    ps.add_argument("--source", required=True, type=Path,
+                    help="Folder of source videos.")
+    ps.add_argument("--output", required=True, type=Path,
+                    help="Folder that will hold tier1/ and (in relaxed mode) tier2/.")
+    ps.add_argument("--references", required=True, type=Path,
+                    help="Folder of (manually-culled) target face crops; used to "
+                         "build a single averaged reference embedding.")
+    ps.add_argument("--subject", required=True, type=str,
+                    help="Subject name for filename prefix + caption stub.")
+    ps.add_argument("--mode", choices=["strict", "relaxed"], default="strict",
+                    help="strict = exactly 1 person in frame AND target. "
+                         "relaxed = also allow extra persons whose total bbox "
+                         "area < --max-other-person-area (writes to tier2/). "
+                         "Default strict.")
+    ps.add_argument("--sample-fps", type=float, default=4.0,
+                    help="Frames per second of source to analyze (default 4.0). "
+                         "Higher = finer span boundaries, slower.")
+    ps.add_argument("--min-span-sec", type=float, default=2.0,
+                    help="Drop spans shorter than this (default 2.0).")
+    ps.add_argument("--max-gap-sec", type=float, default=0.5,
+                    help="Tolerated NOT_SOLO gap inside a span (default 0.5).")
+    ps.add_argument("--match-threshold", type=float, default=0.4,
+                    help="Min InsightFace cosine similarity (default 0.4).")
+    ps.add_argument("--min-face-size", type=int, default=80,
+                    help="Min face bbox edge in px (default 80).")
+    ps.add_argument("--max-other-person-area", type=float, default=0.15,
+                    help="Relaxed mode: max fraction of frame area occupied by "
+                         "non-target persons. Default 0.15.")
+    ps.add_argument("--fps-target", type=int, default=24,
+                    help="Output mp4 fps (default 24).")
+    ps.set_defaults(func=cmd_spans)
+
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Exception as e:
+        print(f"[fatal] {e}", file=sys.stderr)
+        traceback.print_exc()
+        return 1
 
 
 if __name__ == "__main__":

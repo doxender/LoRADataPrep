@@ -6,34 +6,51 @@ Local-only tool for cutting long source videos into short training-ready snippet
 
 - Not a LoRA trainer (output feeds musubi-tuner / diffusion-pipe)
 - Not a video editor (no timeline UI)
-- Not an auto-captioner (v0.0.1 writes a caption stub with just the subject name; auto-captioning is v0.0.2)
-- Not cloud-anything (all local; one-time InsightFace model download is the only network touch)
+- Not an auto-captioner (writes a caption stub with just the subject name; auto-captioning is v0.0.3)
+- Not cloud-anything (all local; first-run model downloads are the only network touches)
 
 ## What this IS
 
-A two-surface tool (Tkinter GUI + CLI) wrapping a four-stage local pipeline:
+A two-surface tool (Tkinter GUI + CLI) wrapping a **two-phase local pipeline**:
 
 ```
-source videos -> shot detection -> sharpness filter -> identity match -> ffmpeg cuts -> training-ready snippets
+PHASE 1  source videos → InsightFace detect → DBSCAN cluster-dedupe → top-N face crops
+         user manually deletes non-target faces in File Explorer
+
+PHASE 2  source videos → YOLO person count + InsightFace match per frame
+         → SOLO target span detection (run-length encode with gap tolerance)
+         → tier1/ (strict solo target) and tier2/ (relaxed, minor co-star OK)
+         → ffmpeg extract with caption + metadata sidecars
 ```
 
-## Pipeline
+Phase 1 eliminates the "where do I get reference images of the subject?" problem — the source video bootstraps its own reference set.
+
+## Pipeline diagram
 
 ```
-For each source video:
-  PySceneDetect (ContentDetector)   ->  shot boundaries
-  For each shot of length >= min_scene:
-    Slice into 3-sec candidates aligned to shot start
-    For each candidate:
-      Sample 5 evenly-spaced frames
-      Mean Laplacian variance (OpenCV)             ->  drop if < min_sharpness
-      InsightFace embedding match vs reference set  ->  drop if max(cosine_sim) < match_threshold
-      (no reference set: drop if < 2 of 5 frames contain any face)
-      ffmpeg -> <subject>_NNN.mp4 (libx264 crf 18 fast, no audio, target fps)
-      <subject>_NNN.txt          caption stub (subject name)
-      <subject>_NNN.json         metadata sidecar (source, start, end, sharpness, match score, shot idx)
-    Cap at max_clips per source video.
-Write _summary.json with overall stats.
+                     STEP 1 — bootstrap reference set
+   ┌──────────────────────────────────────────────────────────────┐
+   │ source/  →  sample @ N Hz  →  InsightFace detect faces      │
+   │          →  DBSCAN cluster dedupe (cosine eps=0.4)           │
+   │          →  save sharpest rep per cluster                    │
+   │          →  working/faces/face_001.png … face_100.png        │
+   └──────────────────────────────────────────────────────────────┘
+
+                     ↓  USER manually deletes non-target faces
+
+                     STEP 2 — SOLO span extraction
+   ┌──────────────────────────────────────────────────────────────┐
+   │ working/faces/  →  averaged reference embedding              │
+   │ source/  →  sample @ M fps                                   │
+   │          →  YOLO person count   ┐                            │
+   │          →  InsightFace match    ├→ label SOLO_STRICT /      │
+   │                                  │   SOLO_RELAXED / NOT_SOLO │
+   │          →  run-length-encode SOLO frames into spans         │
+   │             (gap tolerance, min span length)                 │
+   │          →  ffmpeg extract per span                          │
+   │          →  working/extracted/tier1/<subject>_NNN.{mp4,txt,json}
+   │             (relaxed) working/extracted/tier2/...            │
+   └──────────────────────────────────────────────────────────────┘
 ```
 
 ## Running it
@@ -44,81 +61,129 @@ Write _summary.json with overall stats.
 C:\ComputerSource\LoRADataPrep\launch.bat
 ```
 
+GUI workflow:
+
+1. Pick **Source folder** (your long source videos)
+2. Pick **Working folder** (will contain `faces/` and `extracted/`)
+3. Type **Subject name** (e.g. `ginger_lynn`)
+4. Click **Extract Face Crops** (STEP 1)
+5. Click **Open Faces Folder** — File Explorer opens. Delete every face that is NOT the subject.
+6. Pick **Mode** (strict or relaxed)
+7. Click **Extract Spans** (STEP 2)
+8. Review the output in `working/extracted/tier1/` (and `tier2/` if relaxed)
+
 ### CLI
 
 ```
-cd C:\ComputerSource\LoRADataPrep
-python extract_clips.py --source <folder> --output <folder> --subject <name> [options]
-```
+# Phase 1
+python extract_clips.py faces ^
+  --source  C:\AIActorData\GingerLynn\source ^
+  --output  C:\AIActorData\GingerLynn\faces ^
+  --count   100
 
-### Example: Ginger Lynn POC
+# ↓ user deletes non-target faces
 
-```
-python extract_clips.py ^
-  --source C:\ComputerSource\ai_actors\source_video\ginger_lynn ^
-  --output C:\ComputerSource\ai_actors\training_data\ginger_lynn ^
-  --subject ginger_lynn ^
-  --references C:\ComputerSource\ai_actors\references\ginger_lynn ^
-  --clip-duration 3.0 ^
-  --max-clips 30 ^
-  --min-sharpness 50 ^
-  --match-threshold 0.4
+# Phase 2 (strict)
+python extract_clips.py spans ^
+  --source     C:\AIActorData\GingerLynn\source ^
+  --output     C:\AIActorData\GingerLynn\extracted ^
+  --references C:\AIActorData\GingerLynn\faces ^
+  --subject    ginger_lynn ^
+  --mode       strict
 ```
 
 ### Requirements
 
-- Python 3.10+
+- Python 3.10+ (3.14 OK; insightface needs MSVC Build Tools to compile)
 - Packages from `requirements.txt`:
 
 ```
 pip install -r requirements.txt
 ```
 
-- ffmpeg (auto-detected: system PATH -> imageio-ffmpeg bundle -> Dan's ComfyUI venv -> error)
-- InsightFace `buffalo_l` weights (auto-downloaded on first run, ~280MB, cached local thereafter)
+- ffmpeg (auto-detected: system PATH → imageio-ffmpeg bundle → Dan's ComfyUI venv → error)
+- InsightFace `buffalo_l` weights (auto-downloaded on first use, ~280 MB, cached local)
+- YOLOv8n weights (auto-downloaded on first use, ~6 MB, cached local)
 
 ## CLI flags
 
+### `faces` subcommand
+
 ```
---source PATH               folder of source videos (mp4/mkv/avi/mov/webm/wmv)    required
---output PATH               folder for extracted clips                            required
---subject NAME              subject name; used as filename prefix + caption stub  required
---references PATH           folder of reference images for identity match         optional
---clip-duration FLOAT       seconds per snippet                                   default 3.0
---min-scene FLOAT           min shot length to even consider                      default 2.0
---max-clips INT             cap per source video (prevents over-representation)   default 30
---min-sharpness FLOAT       min mean Laplacian variance to keep                   default 50.0
---min-face-size INT         min face bbox edge (px); smaller faces ignored        default 80
---match-threshold FLOAT     min cosine similarity to reference embedding          default 0.4
---fps-target INT            output fps                                            default 24
+--source PATH              folder of source videos (mp4/mkv/avi/mov/webm/wmv)  required
+--output PATH              folder for face_NNN.png crops                       required
+--count INT                total budget of face crops to save                  default 100
+--per-video-cap INT        max candidates per source video pre-cluster         default ceil(count*5/n_videos)
+--sample-rate FLOAT        frames per second of source to analyze              default 2.0
+--min-face-size INT        min face bbox edge (px)                             default 80
+--no-cluster               disable DBSCAN; round-robin source-diverse instead  default cluster on
+```
+
+### `spans` subcommand
+
+```
+--source PATH              folder of source videos                              required
+--output PATH              folder for tier1/ + tier2/                           required
+--references PATH          folder of culled face crops (from `faces`)           required
+--subject NAME             filename prefix + caption stub                       required
+--mode strict|relaxed      strict = solo target only; relaxed = + minor co-star default strict
+--sample-fps FLOAT         frames per second to analyze                         default 4.0
+--min-span-sec FLOAT       drop spans shorter than this                         default 2.0
+--max-gap-sec FLOAT        tolerated NOT_SOLO gap inside a span                 default 0.5
+--match-threshold FLOAT    cosine similarity floor                              default 0.4
+--min-face-size INT        min face bbox edge (px)                              default 80
+--max-other-person-area F  relaxed mode: max frame fraction for non-target      default 0.15
+--fps-target INT           output mp4 fps                                       default 24
 ```
 
 ## Output format
 
-For `--subject ginger_lynn` and 47 surviving clips:
+### Phase 1 output
 
 ```
-output/
-  ginger_lynn_001.mp4         3-sec clip, libx264 crf 18 fast, no audio, 24 fps
-  ginger_lynn_001.txt         caption stub: "ginger_lynn"
-  ginger_lynn_001.json        metadata: source, start_sec, end_sec, sharpness_mean,
-                                        face_match_score, shot_idx
+working/faces/
+  face_001.png          face crop with 30% margin around InsightFace bbox
+  face_002.png
   ...
-  ginger_lynn_047.mp4
-  _summary.json               overall stats: source files, clips kept/dropped/drop reasons
+  face_NNN.png          (up to --count of them)
+  _extraction_log.json  stats: n_candidates, n_clusters, per-video breakdown
 ```
 
-Drop into musubi-tuner / diffusion-pipe as your training dataset. Hand-review the surviving clips and delete any that don't belong before training.
+User opens `working/faces/` in File Explorer with preview pane enabled, deletes every face that is NOT the subject. Leftover faces = the reference set.
 
-## Limitations / known gaps (v0.0.1)
+### Phase 2 output
 
-- **Caption stub only.** Every `.txt` contains just the subject name. Real captioning (CogVLM2, JoyCaption) is v0.0.2.
-- **CPU InsightFace.** `onnxruntime` (CPU) only. `onnxruntime-gpu` swap is v0.0.2 — RTX 5090 sits idle.
-- **Hardcoded ffmpeg fallback path.** Dan's ComfyUI venv path baked in. Moves to `config.ini` in v0.0.2.
-- **No diversity sampling.** May surface 30 near-identical 3-sec snippets from a single long shot. Clustering pass is v0.0.2.
-- **No crop / framing normalization.** Outputs are at source resolution. Aspect / face-centering pass is v0.0.2.
-- **Synchronous CLI from the GUI.** GUI streams stdout but the CLI itself runs serially. Parallelism over source files is a future thing.
-- **Tkinter ugly.** Forms app, not a polished product. Switch to PyQt/Gradio if appearance matters later.
+For `--subject ginger_lynn` in **strict** mode:
+
+```
+working/extracted/
+  tier1/
+    ginger_lynn_001.mp4    variable-length span (the natural SOLO scene)
+    ginger_lynn_001.txt    caption stub: "ginger_lynn"
+    ginger_lynn_001.json   metadata: tier, source, start_sec, end_sec, labels,
+                                     sim_max, sim_mean, mode, sample_fps, threshold
+    ...
+  _summary.json            overall stats: per-video, frame counts, span counts
+```
+
+In **relaxed** mode, additionally:
+
+```
+  tier2/
+    ginger_lynn_NNN.mp4    span where SOME frames had minor co-star presence
+    ...
+```
+
+Tier 1 is the cleanest training data. Tier 2 is acceptable supplement if Tier 1 yield is too low. Drop both into musubi-tuner / diffusion-pipe as your training dataset; review and prune borderline tier2 clips first.
+
+## Limitations / known gaps (v0.0.2)
+
+- **Caption stub only.** Every `.txt` contains just the subject name. Real captioning (CogVLM2, JoyCaption) is v0.0.3.
+- **Face-not-visible frames are still dropped.** If the target's face goes off-screen but their body is the prominent figure, the clip is lost. Body re-identification (torchreid) is v0.0.3.
+- **Hardcoded ffmpeg fallback path.** Dan's ComfyUI venv path baked in. Moves to `config.ini` in v0.0.3.
+- **YOLO and InsightFace run sequentially per frame.** Could be batched / parallelized for ~2-4× throughput; v0.0.3.
+- **No image LoRA mode.** Output is always video clips. SDXL/Flux still LoRAs need a `--stills` mode that drops single frames; v0.0.3.
+- **Tkinter ugly.** Forms app, not polished. Switch to PyQt/Gradio if appearance matters later.
 
 ## See also
 

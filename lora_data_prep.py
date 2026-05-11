@@ -1,7 +1,14 @@
 """
-lora_data_prep.py - Tkinter GUI wrapper around extract_clips.py.
+lora_data_prep.py - Tkinter GUI wrapper around extract_clips.py. v0.0.2.
 
-Forms + browse buttons + scrollable log streaming subprocess stdout.
+Two-button workflow:
+  STEP 1  Extract face crops from source videos into <working>/faces/.
+          User then manually opens that folder and deletes all non-target faces.
+  STEP 2  Detect SOLO target spans across source videos. Reads the
+          (manually-culled) <working>/faces/ as the reference set.
+          Output: <working>/extracted/tier1/ and (relaxed) tier2/.
+
+Both buttons stream the subprocess stdout into a shared log area.
 
 See README.md / CONTEXT.md for full documentation.
 """
@@ -14,7 +21,7 @@ import sys
 import threading
 from pathlib import Path
 from tkinter import (
-    BOTH, DISABLED, END, LEFT, NORMAL, RIGHT, Tk, X, Y, StringVar,
+    BOTH, BooleanVar, DISABLED, END, LEFT, NORMAL, StringVar, Tk, X,
     filedialog, messagebox,
 )
 from tkinter import ttk
@@ -28,20 +35,27 @@ EXTRACT_SCRIPT = SCRIPT_DIR / "extract_clips.py"
 class App:
     def __init__(self, root: Tk) -> None:
         self.root = root
-        root.title("LoRA Data Prep")
-        root.geometry("780x720")
+        root.title("LoRA Data Prep v0.0.2")
+        root.geometry("880x820")
 
         self.vars = {
+            # shared
             "source": StringVar(),
-            "output": StringVar(),
+            "working": StringVar(),
             "subject": StringVar(),
-            "references": StringVar(),
-            "clip_duration": StringVar(value="3.0"),
-            "min_scene": StringVar(value="2.0"),
-            "max_clips": StringVar(value="30"),
-            "min_sharpness": StringVar(value="50.0"),
-            "min_face_size": StringVar(value="80"),
+            # step 1 (faces)
+            "count": StringVar(value="100"),
+            "sample_rate": StringVar(value="2.0"),
+            "min_face_size_p1": StringVar(value="80"),
+            "cluster": BooleanVar(value=True),
+            # step 2 (spans)
+            "mode": StringVar(value="strict"),
+            "sample_fps": StringVar(value="4.0"),
+            "min_span_sec": StringVar(value="2.0"),
+            "max_gap_sec": StringVar(value="0.5"),
             "match_threshold": StringVar(value="0.4"),
+            "min_face_size_p2": StringVar(value="80"),
+            "max_other_person_area": StringVar(value="0.15"),
             "fps_target": StringVar(value="24"),
         }
 
@@ -55,57 +69,129 @@ class App:
 
         top = ttk.Frame(self.root)
         top.pack(fill=X, **pad)
+        self._path_row(top, 0, "Source folder",   "source",  self._browse_source,
+                       hint="folder of long source videos")
+        self._path_row(top, 1, "Working folder",  "working", self._browse_working,
+                       hint="will contain faces/ and extracted/{tier1,tier2}/")
 
-        # Path rows
-        self._path_row(top, 0, "Source folder",     "source",     self._browse_source)
-        self._path_row(top, 1, "Output folder",     "output",     self._browse_output)
-        self._path_row(top, 2, "Reference folder",  "references", self._browse_references,
-                       hint="(optional, enables identity match)")
-
-        # Subject row
-        ttk.Label(top, text="Subject name").grid(row=3, column=0, sticky="w", padx=4, pady=4)
+        ttk.Label(top, text="Subject name").grid(row=2, column=0, sticky="w",
+                                                  padx=4, pady=4)
         ttk.Entry(top, textvariable=self.vars["subject"], width=40).grid(
-            row=3, column=1, sticky="w", padx=4, pady=4
+            row=2, column=1, sticky="w", padx=4, pady=4
         )
-        ttk.Label(top, text="e.g. ginger_lynn  (used as filename prefix + caption)").grid(
-            row=3, column=2, sticky="w", padx=4
+        ttk.Label(top, text="e.g. ginger_lynn", foreground="gray").grid(
+            row=2, column=2, sticky="w", padx=4
         )
 
-        # Separator
         ttk.Separator(self.root, orient="horizontal").pack(fill=X, padx=6, pady=8)
 
-        # Settings block
-        settings = ttk.LabelFrame(self.root, text="Extraction settings")
-        settings.pack(fill=X, padx=6, pady=4)
+        # ---- STEP 1 ---- #
+        step1 = ttk.LabelFrame(self.root, text="STEP 1 — Extract face crops")
+        step1.pack(fill=X, padx=6, pady=4)
 
-        rows = [
-            ("Clip duration (s)",      "clip_duration",   "3.0"),
-            ("Min scene (s)",          "min_scene",       "2.0"),
-            ("Max clips per video",    "max_clips",       "30"),
-            ("Min sharpness",          "min_sharpness",   "50.0"),
-            ("Min face size (px)",     "min_face_size",   "80"),
-            ("Face match threshold",   "match_threshold", "0.4"),
-            ("Output FPS",             "fps_target",      "24"),
-        ]
-        for i, (label, key, default) in enumerate(rows):
-            r, c = divmod(i, 2)
-            ttk.Label(settings, text=label).grid(row=r, column=c * 2, sticky="w",
+        # row 0: count + sample rate
+        ttk.Label(step1, text="Face crop budget").grid(row=0, column=0, sticky="w",
+                                                       padx=6, pady=3)
+        ttk.Entry(step1, textvariable=self.vars["count"], width=10).grid(
+            row=0, column=1, sticky="w", padx=6, pady=3
+        )
+        ttk.Label(step1, text="Sample rate (Hz)").grid(row=0, column=2, sticky="w",
+                                                        padx=6, pady=3)
+        ttk.Entry(step1, textvariable=self.vars["sample_rate"], width=10).grid(
+            row=0, column=3, sticky="w", padx=6, pady=3
+        )
+
+        # row 1: min face size + cluster checkbox
+        ttk.Label(step1, text="Min face size (px)").grid(row=1, column=0, sticky="w",
+                                                          padx=6, pady=3)
+        ttk.Entry(step1, textvariable=self.vars["min_face_size_p1"], width=10).grid(
+            row=1, column=1, sticky="w", padx=6, pady=3
+        )
+        ttk.Checkbutton(step1, text="Cluster-dedupe (DBSCAN)",
+                         variable=self.vars["cluster"]).grid(
+            row=1, column=2, columnspan=2, sticky="w", padx=6, pady=3
+        )
+
+        # row 2: buttons
+        s1_btns = ttk.Frame(step1)
+        s1_btns.grid(row=2, column=0, columnspan=4, sticky="w", padx=4, pady=6)
+        self.btn_step1 = ttk.Button(s1_btns, text="Extract Face Crops",
+                                     command=self._on_step1)
+        self.btn_step1.pack(side=LEFT, padx=4)
+        self.btn_open_faces = ttk.Button(s1_btns, text="Open Faces Folder",
+                                          command=self._open_faces)
+        self.btn_open_faces.pack(side=LEFT, padx=4)
+        ttk.Label(s1_btns, text="(after extraction, delete all non-target faces "
+                                "in File Explorer before STEP 2)",
+                  foreground="gray").pack(side=LEFT, padx=10)
+
+        # ---- STEP 2 ---- #
+        step2 = ttk.LabelFrame(self.root, text="STEP 2 — Extract SOLO target spans")
+        step2.pack(fill=X, padx=6, pady=4)
+
+        # row 0: mode radio
+        ttk.Label(step2, text="Mode").grid(row=0, column=0, sticky="w", padx=6, pady=3)
+        mode_frame = ttk.Frame(step2)
+        mode_frame.grid(row=0, column=1, columnspan=3, sticky="w", padx=4, pady=3)
+        ttk.Radiobutton(mode_frame, text="Strict (solo target only) → tier1",
+                         variable=self.vars["mode"], value="strict").pack(side=LEFT, padx=4)
+        ttk.Radiobutton(mode_frame, text="Relaxed (allow minor co-star) → tier1 + tier2",
+                         variable=self.vars["mode"], value="relaxed").pack(side=LEFT, padx=4)
+
+        # row 1: sample fps + min span + max gap
+        ttk.Label(step2, text="Sample fps").grid(row=1, column=0, sticky="w",
                                                   padx=6, pady=3)
-            ttk.Entry(settings, textvariable=self.vars[key], width=10).grid(
-                row=r, column=c * 2 + 1, sticky="w", padx=6, pady=3
-            )
+        ttk.Entry(step2, textvariable=self.vars["sample_fps"], width=10).grid(
+            row=1, column=1, sticky="w", padx=6, pady=3
+        )
+        ttk.Label(step2, text="Min span (s)").grid(row=1, column=2, sticky="w",
+                                                    padx=6, pady=3)
+        ttk.Entry(step2, textvariable=self.vars["min_span_sec"], width=10).grid(
+            row=1, column=3, sticky="w", padx=6, pady=3
+        )
 
-        # Buttons
-        btn_row = ttk.Frame(self.root)
-        btn_row.pack(fill=X, padx=6, pady=8)
-        self.start_btn = ttk.Button(btn_row, text="Start Extraction",
-                                     command=self._on_start)
-        self.start_btn.pack(side=LEFT, padx=4)
-        self.open_btn = ttk.Button(btn_row, text="Open Output Folder",
-                                    command=self._open_output)
-        self.open_btn.pack(side=LEFT, padx=4)
+        # row 2: max gap + match threshold
+        ttk.Label(step2, text="Max gap (s)").grid(row=2, column=0, sticky="w",
+                                                   padx=6, pady=3)
+        ttk.Entry(step2, textvariable=self.vars["max_gap_sec"], width=10).grid(
+            row=2, column=1, sticky="w", padx=6, pady=3
+        )
+        ttk.Label(step2, text="Match threshold").grid(row=2, column=2, sticky="w",
+                                                       padx=6, pady=3)
+        ttk.Entry(step2, textvariable=self.vars["match_threshold"], width=10).grid(
+            row=2, column=3, sticky="w", padx=6, pady=3
+        )
 
-        # Log
+        # row 3: min face size + max other-person area
+        ttk.Label(step2, text="Min face size (px)").grid(row=3, column=0, sticky="w",
+                                                          padx=6, pady=3)
+        ttk.Entry(step2, textvariable=self.vars["min_face_size_p2"], width=10).grid(
+            row=3, column=1, sticky="w", padx=6, pady=3
+        )
+        ttk.Label(step2, text="Max co-star area (relaxed)").grid(row=3, column=2, sticky="w",
+                                                                  padx=6, pady=3)
+        ttk.Entry(step2, textvariable=self.vars["max_other_person_area"], width=10).grid(
+            row=3, column=3, sticky="w", padx=6, pady=3
+        )
+
+        # row 4: output fps
+        ttk.Label(step2, text="Output FPS").grid(row=4, column=0, sticky="w",
+                                                  padx=6, pady=3)
+        ttk.Entry(step2, textvariable=self.vars["fps_target"], width=10).grid(
+            row=4, column=1, sticky="w", padx=6, pady=3
+        )
+
+        # row 5: buttons
+        s2_btns = ttk.Frame(step2)
+        s2_btns.grid(row=5, column=0, columnspan=4, sticky="w", padx=4, pady=6)
+        self.btn_step2 = ttk.Button(s2_btns, text="Extract Spans",
+                                     command=self._on_step2)
+        self.btn_step2.pack(side=LEFT, padx=4)
+        self.btn_open_output = ttk.Button(s2_btns, text="Open Output Folder",
+                                           command=self._open_output)
+        self.btn_open_output.pack(side=LEFT, padx=4)
+
+        # ---- LOG ---- #
         log_frame = ttk.LabelFrame(self.root, text="Log")
         log_frame.pack(fill=BOTH, expand=True, padx=6, pady=6)
         self.log = ScrolledText(log_frame, wrap="word", height=20,
@@ -115,7 +201,8 @@ class App:
 
     def _path_row(self, parent, row: int, label: str, key: str,
                    browse_cmd, hint: str = "") -> None:
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=4, pady=4)
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w",
+                                            padx=4, pady=4)
         ttk.Entry(parent, textvariable=self.vars[key], width=60).grid(
             row=row, column=1, sticky="we", padx=4, pady=4
         )
@@ -134,28 +221,35 @@ class App:
         if d:
             self.vars["source"].set(d)
 
-    def _browse_output(self) -> None:
-        d = filedialog.askdirectory(title="Output folder")
+    def _browse_working(self) -> None:
+        d = filedialog.askdirectory(title="Working folder (will hold faces/ + extracted/)")
         if d:
-            self.vars["output"].set(d)
+            self.vars["working"].set(d)
 
-    def _browse_references(self) -> None:
-        d = filedialog.askdirectory(title="Reference image folder (optional)")
-        if d:
-            self.vars["references"].set(d)
+    def _faces_dir(self) -> Path:
+        return Path(self.vars["working"].get()) / "faces"
+
+    def _output_dir(self) -> Path:
+        return Path(self.vars["working"].get()) / "extracted"
+
+    def _open_faces(self) -> None:
+        self._open_or_create(self._faces_dir(), "faces")
 
     def _open_output(self) -> None:
-        out = self.vars["output"].get().strip()
-        if not out:
-            messagebox.showwarning("LoRA Data Prep", "No output folder set yet.")
+        self._open_or_create(self._output_dir(), "extracted output")
+
+    def _open_or_create(self, p: Path, label: str) -> None:
+        wf = self.vars["working"].get().strip()
+        if not wf:
+            messagebox.showwarning("LoRA Data Prep",
+                                    "Set a Working folder first.")
             return
-        p = Path(out)
-        if not p.exists():
-            try:
-                p.mkdir(parents=True, exist_ok=True)
-            except Exception as e:
-                messagebox.showerror("LoRA Data Prep", f"Could not create folder:\n{e}")
-                return
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            messagebox.showerror("LoRA Data Prep",
+                                  f"Could not create {label} folder:\n{e}")
+            return
         if sys.platform.startswith("win"):
             os.startfile(str(p))  # type: ignore[attr-defined]
         elif sys.platform == "darwin":
@@ -176,73 +270,122 @@ class App:
         self.log.delete("1.0", END)
         self.log.configure(state=DISABLED)
 
-    # ---- Start / subprocess ---- #
+    # ---- Validation ---- #
 
-    def _validate(self) -> bool:
-        for key in ("source", "output", "subject"):
+    def _validate_common(self) -> bool:
+        for key in ("source", "working", "subject"):
             if not self.vars[key].get().strip():
                 messagebox.showerror("LoRA Data Prep",
-                                     f"Required: {key.replace('_', ' ')}")
+                                      f"Required: {key.replace('_', ' ')}")
                 return False
         src = Path(self.vars["source"].get())
         if not src.exists():
             messagebox.showerror("LoRA Data Prep",
                                   f"Source folder not found:\n{src}")
             return False
-        refs = self.vars["references"].get().strip()
-        if refs and not Path(refs).exists():
-            messagebox.showerror("LoRA Data Prep",
-                                  f"Reference folder not found:\n{refs}")
-            return False
-        # numeric sanity
+        return True
+
+    # ---- STEP 1 launch ---- #
+
+    def _on_step1(self) -> None:
+        if not self._validate_common():
+            return
         try:
-            float(self.vars["clip_duration"].get())
-            float(self.vars["min_scene"].get())
-            int(self.vars["max_clips"].get())
-            float(self.vars["min_sharpness"].get())
-            int(self.vars["min_face_size"].get())
-            float(self.vars["match_threshold"].get())
-            int(self.vars["fps_target"].get())
+            int(self.vars["count"].get())
+            float(self.vars["sample_rate"].get())
+            int(self.vars["min_face_size_p1"].get())
         except ValueError as e:
             messagebox.showerror("LoRA Data Prep",
                                   f"Numeric field invalid: {e}")
-            return False
-        return True
-
-    def _build_cmd(self) -> list[str]:
-        cmd = [
-            sys.executable, "-u", str(EXTRACT_SCRIPT),
-            "--source", self.vars["source"].get(),
-            "--output", self.vars["output"].get(),
-            "--subject", self.vars["subject"].get(),
-            "--clip-duration", self.vars["clip_duration"].get(),
-            "--min-scene", self.vars["min_scene"].get(),
-            "--max-clips", self.vars["max_clips"].get(),
-            "--min-sharpness", self.vars["min_sharpness"].get(),
-            "--min-face-size", self.vars["min_face_size"].get(),
-            "--match-threshold", self.vars["match_threshold"].get(),
-            "--fps-target", self.vars["fps_target"].get(),
-        ]
-        refs = self.vars["references"].get().strip()
-        if refs:
-            cmd.extend(["--references", refs])
-        return cmd
-
-    def _on_start(self) -> None:
-        if not self._validate():
             return
         if not EXTRACT_SCRIPT.exists():
             messagebox.showerror("LoRA Data Prep",
                                   f"extract_clips.py not found at:\n{EXTRACT_SCRIPT}")
             return
+
+        faces_dir = self._faces_dir()
+        faces_dir.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            sys.executable, "-u", str(EXTRACT_SCRIPT), "faces",
+            "--source", self.vars["source"].get(),
+            "--output", str(faces_dir),
+            "--count", self.vars["count"].get(),
+            "--sample-rate", self.vars["sample_rate"].get(),
+            "--min-face-size", self.vars["min_face_size_p1"].get(),
+        ]
+        if not self.vars["cluster"].get():
+            cmd.append("--no-cluster")
+
+        self._launch_subprocess(cmd, self.btn_step1, "Extract Face Crops")
+
+    # ---- STEP 2 launch ---- #
+
+    def _on_step2(self) -> None:
+        if not self._validate_common():
+            return
+        try:
+            float(self.vars["sample_fps"].get())
+            float(self.vars["min_span_sec"].get())
+            float(self.vars["max_gap_sec"].get())
+            float(self.vars["match_threshold"].get())
+            int(self.vars["min_face_size_p2"].get())
+            float(self.vars["max_other_person_area"].get())
+            int(self.vars["fps_target"].get())
+        except ValueError as e:
+            messagebox.showerror("LoRA Data Prep",
+                                  f"Numeric field invalid: {e}")
+            return
+        if not EXTRACT_SCRIPT.exists():
+            messagebox.showerror("LoRA Data Prep",
+                                  f"extract_clips.py not found at:\n{EXTRACT_SCRIPT}")
+            return
+
+        faces_dir = self._faces_dir()
+        if not faces_dir.exists() or not any(faces_dir.glob("*.png")):
+            messagebox.showerror(
+                "LoRA Data Prep",
+                f"No face crops found in:\n{faces_dir}\n\n"
+                "Run STEP 1 first, then cull non-target faces."
+            )
+            return
+
+        output_dir = self._output_dir()
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            sys.executable, "-u", str(EXTRACT_SCRIPT), "spans",
+            "--source", self.vars["source"].get(),
+            "--output", str(output_dir),
+            "--references", str(faces_dir),
+            "--subject", self.vars["subject"].get(),
+            "--mode", self.vars["mode"].get(),
+            "--sample-fps", self.vars["sample_fps"].get(),
+            "--min-span-sec", self.vars["min_span_sec"].get(),
+            "--max-gap-sec", self.vars["max_gap_sec"].get(),
+            "--match-threshold", self.vars["match_threshold"].get(),
+            "--min-face-size", self.vars["min_face_size_p2"].get(),
+            "--max-other-person-area", self.vars["max_other_person_area"].get(),
+            "--fps-target", self.vars["fps_target"].get(),
+        ]
+
+        self._launch_subprocess(cmd, self.btn_step2, "Extract Spans")
+
+    # ---- Subprocess plumbing ---- #
+
+    def _launch_subprocess(self, cmd: list[str], btn: ttk.Button,
+                            btn_text: str) -> None:
         self._log_clear()
-        cmd = self._build_cmd()
         self._log_write(f"$ {' '.join(cmd)}\n\n")
-        self.start_btn.configure(state=DISABLED, text="Running...")
-        t = threading.Thread(target=self._run_subprocess, args=(cmd,), daemon=True)
+        btn.configure(state=DISABLED, text="Running...")
+        self.btn_step1.configure(state=DISABLED)
+        self.btn_step2.configure(state=DISABLED)
+        t = threading.Thread(target=self._run_subprocess,
+                              args=(cmd, btn, btn_text), daemon=True)
         t.start()
 
-    def _run_subprocess(self, cmd: list[str]) -> None:
+    def _run_subprocess(self, cmd: list[str], btn: ttk.Button,
+                         btn_text: str) -> None:
         try:
             self._proc = subprocess.Popen(
                 cmd,
@@ -254,7 +397,6 @@ class App:
             )
             assert self._proc.stdout is not None
             for line in self._proc.stdout:
-                # marshal back to main thread
                 self.root.after(0, self._log_write, line)
             self._proc.wait()
             rc = self._proc.returncode
@@ -263,10 +405,12 @@ class App:
             self.root.after(0, self._log_write, f"\n[error] {e}\n")
         finally:
             self._proc = None
-            self.root.after(0, self._reenable_start)
+            self.root.after(0, self._reenable_buttons, btn, btn_text)
 
-    def _reenable_start(self) -> None:
-        self.start_btn.configure(state=NORMAL, text="Start Extraction")
+    def _reenable_buttons(self, btn: ttk.Button, btn_text: str) -> None:
+        btn.configure(state=NORMAL, text=btn_text)
+        self.btn_step1.configure(state=NORMAL)
+        self.btn_step2.configure(state=NORMAL)
 
 
 def main() -> int:

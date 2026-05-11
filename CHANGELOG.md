@@ -4,6 +4,83 @@ Newest entries on top.
 
 ---
 
+## v0.0.2 — 2026-05-11 — Face-bootstrap + SOLO span detection
+
+**By:** Claude in session with Dan.
+
+**Context:** v0.0.1 required the user to source reference images of the subject externally (manual screenshots + cropping). For each new actor, that was a tedious afternoon. v0.0.2 eliminates that step: the source video itself becomes the reference data source. Dan's framing: "We'll have a folder of ginger faces. The program will look frame by frame for starting and ending clips of solo ginger + face & not other person. It will then cut those scenes into clips for review." Also accepts that "rando legs in frame" is sometimes acceptable training input via a relaxed tier.
+
+**Shipped:**
+
+- Subcommand CLI (breaking change vs v0.0.1): `extract_clips.py faces ...` and `extract_clips.py spans ...`
+- Phase 1 (`faces`): sample source videos → InsightFace detection → DBSCAN cluster-dedupe → save top-N distinct face crops to `<output>/face_NNN.png` + `_extraction_log.json`
+- Phase 2 (`spans`): YOLO person count + InsightFace identity match per sampled frame → run-length-encoded SOLO target spans (with gap tolerance) → tier1 (strict) / tier2 (relaxed: minor co-star area) routing → ffmpeg extract with caption + metadata sidecars
+- GUI rebuilt as two-button workflow: STEP 1 button extracts faces → user culls non-target faces manually in File Explorer → STEP 2 button extracts spans
+- Working-folder convention: `<working>/faces/` and `<working>/extracted/tier{1,2}/`
+- InsightFace tries CUDA first, falls back to CPU (was CPU-only in v0.0.1)
+- YOLO via ultralytics yolov8n.pt (auto-downloads ~6 MB on first use; uses GPU if torch+CUDA available)
+
+**New CLI flags:**
+
+```
+faces  --source     folder of source videos                              required
+       --output     folder for face_NNN.png crops                         required
+       --count      total budget of face crops to save                    default 100
+       --per-video-cap   max candidates per video pre-cluster             default ceil(count*5/n_videos)
+       --sample-rate     frames per second to analyze                     default 2.0
+       --min-face-size   px                                               default 80
+       --no-cluster      disable DBSCAN; round-robin source-diverse instead
+
+spans  --source     folder of source videos                              required
+       --output     folder for tier1/ + (relaxed) tier2/                  required
+       --references folder of culled face crops                           required
+       --subject    name for filename prefix + caption stub               required
+       --mode       strict | relaxed                                      default strict
+       --sample-fps frames per second to analyze                          default 4.0
+       --min-span-sec    drop spans shorter than this                     default 2.0
+       --max-gap-sec     tolerated NOT_SOLO gap inside a span             default 0.5
+       --match-threshold cosine similarity floor                          default 0.4
+       --min-face-size   px                                               default 80
+       --max-other-person-area  relaxed mode: max frame fraction          default 0.15
+       --fps-target      output mp4 fps                                   default 24
+```
+
+**Breaking changes vs v0.0.1:**
+
+- CLI surface: single-command `python extract_clips.py --source ... --output ... --subject ...` is GONE. Use `extract_clips.py faces ...` or `extract_clips.py spans ...` instead.
+- GUI form layout: split into STEP 1 / STEP 2 frames; old combined form removed.
+- Output layout: was flat `<output>/<subject>_NNN.mp4`; now `<working>/extracted/tier1/<subject>_NNN.mp4` (and `tier2/` in relaxed mode).
+
+**Hardcoded paths (still — moves to `config.ini` in v0.0.3):**
+
+```
+ffmpeg fallback     C:/Users/danox/Documents/ComfyUI/.venv/Lib/site-packages/
+                    imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe
+```
+
+**New deps:**
+
+```
+ultralytics>=8.0     YOLOv8n person detection
+scikit-learn>=1.3    DBSCAN cluster-dedupe
+pillow>=10.0         face crop image saving
+```
+
+**Open for v0.0.3:**
+
+- Auto-captioning via local CogVLM2 or JoyCaption (caption stub → real caption)
+- `config.ini` for paths
+- `onnxruntime-gpu` explicit dep (CUDA path is best-effort right now)
+- Body re-identification (torchreid OSNet) for face-not-visible target frames
+- Image LoRA mode — output stills instead of video clips (SDXL / Flux)
+- Per-shot crop / framing normalization
+- Preview pane: thumbnail grid before commit
+- Span auto-split: chop long spans into uniform clips at training time
+
+**Not tested:** end-to-end run not validated in this session (pip deps not yet installed pending MSVC Build Tools install). Syntax + CLI argparse + GUI imports verified clean. Dan to validate on Ginger Lynn source once deps install.
+
+---
+
 ## v0.0.1 — 2026-05-11 — Initial CLI + Tkinter GUI
 
 **By:** Claude in session with Dan.
@@ -36,7 +113,7 @@ Newest entries on top.
 - `max_clips_per_video` cap to prevent over-representation of any single source
 - Tkinter GUI: source folder, output folder, subject name, optional reference folder, all extraction settings as form fields, scrollable log streaming subprocess stdout, Open Output Folder button, Start button disabled during run
 
-**Hardcoded paths (move to `config.ini` in v0.0.2):**
+**Hardcoded paths (moved to v0.0.2 still pending config.ini):**
 
 ```
 ffmpeg fallback     C:/Users/danox/Documents/ComfyUI/.venv/Lib/site-packages/

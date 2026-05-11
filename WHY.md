@@ -54,3 +54,11 @@ NarrativeStitcher + MultiClipGenerator are **inference-side** (workflow generati
 ## Established
 
 2026-05-11 — Dan kicking off the AI actor POC. First target: Young Ginger Lynn LoRA from ~10 x 5-min source clips. If the pipeline produces a usable LoRA from this input, the casting roster expands.
+
+## v0.0.2 evolution — face-bootstrap + SOLO span detection
+
+Same day, the v0.0.1 pain point surfaced: it required the user to externally source reference images of the subject (manual screenshots + cropping). For each new actor, that was a tedious afternoon. Dan's reframe: "We'll have a folder of ginger faces. The program will look frame by frame for starting and ending clips of solo ginger + face & not other person. It will then cut those scenes into clips for review."
+
+v0.0.2 makes the source video its own reference data source. Phase 1 extracts and clusters faces from the source; the user culls non-target faces in File Explorer (deleting the wrong faces, keeping the right ones). Phase 2 uses the survivors as the reference set and detects continuous SOLO target spans (YOLO person count = 1 + InsightFace match), routing strict spans to `tier1/` and relaxed (minor co-star area) spans to `tier2/`. Output is variable-length scene spans, not arbitrary fixed-duration windows — natural for review and natural for training.
+
+Dan also accepted that "rando legs in frame" is sometimes acceptable training input, which is what the tier2/relaxed branch covers. Tier1 stays the clean backbone; tier2 supplements if tier1 yield is too low.

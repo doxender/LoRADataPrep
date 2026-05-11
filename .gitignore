@@ -32,11 +32,18 @@ config.local.ini
 ~/.insightface/
 models/
 
-# Training output (don't commit extracted clips)
+# YOLO weights (auto-downloaded by ultralytics, ~6 MB for yolov8n)
+*.pt
+
+# Training output (don't commit extracted clips or working data)
 output/
+working/
+extracted/
+faces/
 *.mp4
 *.mkv
 *.webm
+*.png
 
 # But keep these tracked if they ever land in repo root
 !launch.bat

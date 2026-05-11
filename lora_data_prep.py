@@ -1,5 +1,5 @@
 """
-lora_data_prep.py - Tkinter GUI wrapper around extract_clips.py. v0.0.2.
+lora_data_prep.py - Tkinter GUI wrapper around extract_clips.py. v0.0.4.
 
 Two-button workflow:
   STEP 1  Extract face crops from source videos into <working>/faces/.
@@ -10,11 +10,15 @@ Two-button workflow:
 
 Both buttons stream the subprocess stdout into a shared log area.
 
+Session state (all form fields) persists to .last_settings.json next
+to this script — restored on next launch.
+
 See README.md / CONTEXT.md for full documentation.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -30,6 +34,7 @@ from tkinter.scrolledtext import ScrolledText
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
 EXTRACT_SCRIPT = SCRIPT_DIR / "extract_clips.py"
+SETTINGS_FILE = SCRIPT_DIR / ".last_settings.json"
 
 
 class App:
@@ -65,6 +70,43 @@ class App:
 
         self._proc: subprocess.Popen | None = None
         self._build_ui()
+        self._load_settings()
+
+        # Persist on close even if user never hits a Run button
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---- Settings persistence (.last_settings.json) ---- #
+
+    def _load_settings(self) -> None:
+        """Restore all form fields from .last_settings.json if present."""
+        if not SETTINGS_FILE.exists():
+            return
+        try:
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        except Exception as e:
+            print(f"[settings] load failed (using defaults): {e}")
+            return
+        for key, value in data.items():
+            if key not in self.vars:
+                continue
+            try:
+                self.vars[key].set(value)
+            except Exception as e:
+                print(f"[settings] could not set {key}={value!r}: {e}")
+
+    def _save_settings(self) -> None:
+        """Serialize all form fields to .last_settings.json."""
+        try:
+            data = {key: var.get() for key, var in self.vars.items()}
+            SETTINGS_FILE.write_text(
+                json.dumps(data, indent=2), encoding="utf-8"
+            )
+        except Exception as e:
+            print(f"[settings] save failed: {e}")
+
+    def _on_close(self) -> None:
+        self._save_settings()
+        self.root.destroy()
 
     # ---- UI construction ---- #
 
@@ -343,6 +385,7 @@ class App:
         if not self.vars["cluster"].get():
             cmd.append("--no-cluster")
 
+        self._save_settings()
         self._launch_subprocess(cmd, self.btn_step1, "Extract Face Crops")
 
     # ---- STEP 2 launch ---- #
@@ -403,6 +446,7 @@ class App:
         if self.vars["reject_overlap"].get():
             cmd.append("--reject-overlap")
 
+        self._save_settings()
         self._launch_subprocess(cmd, self.btn_step2, "Extract Spans")
 
     # ---- Subprocess plumbing ---- #

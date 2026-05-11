@@ -25,6 +25,9 @@ config.local.ini
 .env
 *.env
 
+# Per-user session state (settings JSON next to script)
+.last_settings.json
+
 # Runtime
 *.log
 

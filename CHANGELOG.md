@@ -4,6 +4,34 @@ Newest entries on top.
 
 ---
 
+## v0.0.4 — 2026-05-11 — Session state persistence
+
+**By:** Claude in session with Dan.
+
+**Context:** Dan: "We're putting our settings into a JSON with the EXE, right?" — we weren't. All form fields (Source / Working / Subject / per-phase tuning / checkboxes) vanished on window close. Dan endorsed file-based persistence over registry (hard to edit, hive bloat, corruption blast radius). New project-tree convention: per-tool session state goes in `<tool-dir>/.last_settings.json` (file-based, next to script, ignored by git). Same pattern applied to MultiClipGenerator simultaneously (its v0.0.2).
+
+**Shipped:**
+
+- All `StringVar` and `BooleanVar` form fields persist to `.last_settings.json` next to `lora_data_prep.py`.
+- Restored on launch — last session's source folder, working folder, subject, every tuning value, every checkbox state all come back.
+- Save triggers: STEP 1 button click, STEP 2 button click (both after validation, before subprocess), and window close (`WM_DELETE_WINDOW`).
+- `.gitignore` updated to exclude `.last_settings.json`.
+- Non-fatal: save/load failures log and continue with defaults.
+
+**Open for v0.0.5+:**
+
+- Auto-captioning via local CogVLM2 or JoyCaption (caption stub → real caption)
+- `config.ini` for tool-install paths (separate from user session state — that's now handled by `.last_settings.json`)
+- Explicit `onnxruntime-gpu` dependency
+- Body re-identification (torchreid OSNet) for face-not-visible target frames
+- Image LoRA mode — output stills instead of video clips (SDXL / Flux)
+- Per-frame dynamic crop (smooth tracking pan) instead of static union bbox
+- Video inpainting (ProPainter / E2FGVI) for salvaging overlap frames
+- Optional GPU ffmpeg encode (h264_nvenc)
+- Preview pane: thumbnail grid before commit
+
+---
+
 ## v0.0.3 — 2026-05-11 — Crop-to-target + reject-overlap
 
 **By:** Claude in session with Dan.

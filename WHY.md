@@ -78,3 +78,19 @@ Companion flag **`--reject-overlap`** addresses the cases where directional crop
 What this combination buys: cleaner tier2 training data when used together with relaxed mode. Tier2 spans now look like "Ginger in her natural spatial region, no co-star pixels in frame" — almost as clean as tier1, drawn from much more of the source catalog.
 
 What it doesn't solve: target-occluded-by-co-star frames (her body is in frame but partially blocked). Video inpainting (ProPainter / E2FGVI) could salvage those — parked for v0.0.4 if the v0.0.3 yield still isn't enough.
+
+## v0.0.5 evolution — algorithm correction (MaxMin diversity per person)
+
+First v0.0.4 STEP 1 smoke test ran on real Ginger source: 150 face candidates collected, only **8 saved** (1 representative per detected person), of which **~1 was Ginger.** Dan diagnosed the algorithm objective was inverted.
+
+The v0.0.4 "cluster + keep one representative per cluster" pattern is dataset *deduplication* — used in ML data prep to slim training sets by dropping near-duplicates. The objective there is "show me one example per distinct thing." For face bootstrap that's exactly wrong: we want the opposite — **many examples of each person we care about, especially the target.**
+
+Dan's reframing: "give me 50 2% different looks of every different person you can find in these tapes." For each detected person, keep N maximally-distinct faces. For Ginger (the target), that gives a usable reference set. For co-stars, you delete those subfolders during cull.
+
+This is the **surveillance gallery-enrollment pattern.** CCTV, border control, casino face-recognition, and the federal NIST FRVT methodology all use exactly this: build N maximally-varied reference faces of a subject across available footage. Algorithm name: **farthest-point sampling** (a.k.a. **MaxMin / k-center greedy**). Used widely in active learning, coreset selection, recommendation diversity, 3D point-cloud subsampling. Standard tool.
+
+The fix in v0.0.5: keep the DBSCAN-by-person stage (still want to know which detected face goes with which person), but replace "pick the sharpest representative per cluster" with "MaxMin-select up to N maximally-distinct faces per cluster." Output goes into per-person subfolders so the cull operation is "delete the wrong subfolders" instead of "delete the wrong files." Threshold auto-scales to 1/N (N=50 → 0.02 cosine-distance), so as the user requests more faces per person, the diversity bar lowers proportionally.
+
+What we kept across the redesign: same DBSCAN clustering pass (with looser eps=0.55 to stop over-splitting same person across angle/lighting variations), same per-video sampling pipeline, same downstream tier1/tier2 span detection. Just swapped the within-cluster sampling step.
+
+Side fixes bundled into v0.0.5: launcher priority chain (was using bare `python` which hits system Python with no deps), `scenedetect[opencv]` → `scenedetect` in requirements.txt (the `[opencv]` extra was dropped in PySceneDetect 0.7).

@@ -1,16 +1,27 @@
 """
-extract_clips.py - LoRA Data Prep CLI core. v0.0.2.
+extract_clips.py - LoRA Data Prep CLI core. v0.0.5.
 
 Two-phase workflow via subcommands:
 
-  faces   Phase 1: bootstrap a reference face set from the source itself.
-          Sample source videos, detect faces, cluster-dedupe, save top-N
-          distinct face crops to <output>/face_NNN.png. User manually
-          opens that folder and deletes all non-target faces.
+  faces   Phase 1: cluster source faces by person, then MaxMin-diversify
+          within each cluster. Sample source videos, detect faces
+          (InsightFace), DBSCAN-cluster by embedding to group same-person
+          faces, then within each person cluster apply farthest-point
+          (MaxMin) selection to keep up to N maximally-distinct faces of
+          that person. Output goes into per-person subfolders
+          (<output>/person_00/face_001.png, person_01/..., ...). User
+          deletes non-target person subfolders in File Explorer before
+          running `spans`.
+
+          This is the standard "gallery enrollment" pattern used by
+          surveillance / biometric systems: build N maximally-varied
+          reference faces of each subject across available footage.
 
   spans   Phase 2: detect SOLO target spans across source videos.
           Per sampled frame: YOLO person count + InsightFace identity match
-          vs. the (manually-culled) reference set. Run-length encode SOLO
+          vs. the (manually-culled) reference set. Reads the references
+          folder recursively so the v0.0.5 per-person subfolder layout
+          works without further user shuffling. Run-length encode SOLO
           frames into variable-length spans, tier-route into
           tier1/ (strict solo target) and tier2/ (relaxed; minor co-star OK),
           extract via ffmpeg with caption + metadata sidecars.
@@ -142,16 +153,23 @@ def get_insightface():
 def build_reference_embedding(reference_folder: Path,
                               min_face_size: int = 40) -> Optional[np.ndarray]:
     """Build a single averaged + re-normalized reference embedding from a
-    folder of face images (the manually-culled output of `faces` phase, or
-    the user's externally-supplied reference set).
+    folder of face images.
+
+    Walks the reference folder RECURSIVELY — supports both:
+      flat layout:        references/face_001.png, face_002.png, ...
+      per-person layout:  references/person_00/face_001.png, person_01/..., ...
+                          (the v0.0.5+ faces-phase output structure;
+                           user is expected to have deleted non-target
+                           person_NN/ subfolders before invoking spans)
 
     Returns None if no faces could be extracted.
     """
     app = get_insightface()
     embs: List[np.ndarray] = []
+    # recursive walk; matches both flat and per-person layouts
     images = sorted([
-        p for p in reference_folder.iterdir()
-        if p.suffix.lower() in IMAGE_EXTS
+        p for p in reference_folder.rglob("*")
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTS
     ])
     for p in images:
         img = cv2.imread(str(p))
@@ -328,73 +346,123 @@ def collect_face_candidates(videos: List[Path], sample_rate: float,
     return candidates
 
 
-def cluster_candidates(candidates: List[Dict],
-                       max_keep: int,
-                       eps: float = 0.4) -> List[Dict]:
-    """DBSCAN-cluster candidates by embedding cosine distance; return one
-    representative per cluster (the sharpest crop), up to `max_keep`.
+def _maxmin_select(pool: List[Dict],
+                   target_n: int,
+                   min_distance: float) -> List[Dict]:
+    """Greedy farthest-point (MaxMin) selection.
 
-    eps=0.4 is roughly the InsightFace "same person" boundary.
+    Starting from the sharpest candidate, repeatedly pick the candidate whose
+    MINIMUM cosine distance to anything already selected is MAXIMIZED.
+
+    Stops when target_n reached OR when no remaining candidate is farther
+    than min_distance from every already-selected face.
+
+    This is the classical k-center greedy 2-approximation, used in
+    surveillance gallery enrollment, active learning, and coreset selection.
+    """
+    if not pool:
+        return []
+    # sort by sharpness so the seed is the best-quality candidate
+    pool_sorted = sorted(pool, key=lambda c: c["sharpness"], reverse=True)
+    selected: List[Dict] = [pool_sorted[0]]
+    selected_embs: List[np.ndarray] = [pool_sorted[0]["embedding"]]
+    remaining: List[Dict] = list(pool_sorted[1:])
+
+    while len(selected) < target_n and remaining:
+        best_idx = -1
+        best_min_dist = -1.0
+        for j, cand in enumerate(remaining):
+            # min cosine distance from this candidate to anything already selected
+            min_d = min(
+                1.0 - float(np.dot(cand["embedding"], emb))
+                for emb in selected_embs
+            )
+            if min_d > best_min_dist:
+                best_min_dist = min_d
+                best_idx = j
+        if best_idx < 0 or best_min_dist < min_distance:
+            break  # exhausted diversity at the threshold
+        selected.append(remaining[best_idx])
+        selected_embs.append(remaining[best_idx]["embedding"])
+        remaining.pop(best_idx)
+
+    return selected
+
+
+def cluster_then_maxmin(candidates: List[Dict],
+                        per_person_count: int,
+                        min_diversity: float,
+                        max_total: int,
+                        person_eps: float = 0.55) -> Dict[int, List[Dict]]:
+    """Two-stage face-bootstrap algorithm:
+
+      1. DBSCAN-cluster all face candidates by embedding cosine distance.
+         Each cluster ≈ one person (eps tuned to keep one person together
+         across angle/lighting variations).
+
+      2. Within each person cluster, run MaxMin diversification to select
+         up to `per_person_count` maximally-distinct faces.
+
+    Returns: dict {cluster_label: [kept candidate dicts, ...]}
     """
     if not candidates:
-        return []
+        return {}
 
     from sklearn.cluster import DBSCAN  # type: ignore
 
     embeddings = np.stack([c["embedding"] for c in candidates])
-    db = DBSCAN(eps=eps, min_samples=1, metric="cosine").fit(embeddings)
+    db = DBSCAN(eps=person_eps, min_samples=1, metric="cosine").fit(embeddings)
     labels = db.labels_
 
-    # group candidates by cluster label
-    clusters: Dict[int, List[int]] = {}
+    persons: Dict[int, List[int]] = {}
     for i, lbl in enumerate(labels):
-        clusters.setdefault(int(lbl), []).append(i)
+        persons.setdefault(int(lbl), []).append(i)
 
-    # representative per cluster = sharpest crop
-    reps: List[Dict] = []
-    for lbl, idxs in clusters.items():
-        idxs.sort(key=lambda i: candidates[i]["sharpness"], reverse=True)
-        rep = candidates[idxs[0]]
-        rep["cluster_size"] = len(idxs)
-        rep["cluster_label"] = lbl
-        reps.append(rep)
+    print(f"[faces] {len(candidates)} candidates -> {len(persons)} person "
+          f"cluster(s)   (DBSCAN eps={person_eps})")
 
-    # sort by cluster size desc then sharpness desc; keep top max_keep
-    reps.sort(key=lambda r: (r["cluster_size"], r["sharpness"]), reverse=True)
-    print(f"[faces] {len(candidates)} candidates -> {len(reps)} clusters; "
-          f"keeping top {min(max_keep, len(reps))}")
-    return reps[:max_keep]
+    kept_per_person: Dict[int, List[Dict]] = {}
+    total = 0
+    # Process largest clusters first so the target subject (most on-screen
+    # time → biggest cluster) is fully served before the total cap kicks in.
+    for lbl, idxs in sorted(persons.items(), key=lambda kv: -len(kv[1])):
+        if total >= max_total:
+            print(f"[faces] hit max_total={max_total}; skipping remaining "
+                  f"{sum(1 for _ in persons.items()) - len(kept_per_person)} person(s)")
+            break
+        members = [candidates[i] for i in idxs]
+        room_left = max(0, max_total - total)
+        kept = _maxmin_select(
+            pool=members,
+            target_n=min(per_person_count, room_left),
+            min_distance=min_diversity,
+        )
+        kept_per_person[lbl] = kept
+        total += len(kept)
+        print(f"[faces] person_{lbl:02d}: cluster_size={len(idxs)}  "
+              f"kept={len(kept)} (max_diverse @ >= {min_diversity:.3f} cos-dist)")
+
+    return kept_per_person
 
 
 def naive_diversity_sample(candidates: List[Dict],
-                           max_keep: int) -> List[Dict]:
-    """Round-robin across source videos, sharpest-first within each video.
-    Used when clustering is disabled."""
-    if not candidates:
-        return []
-    by_source: Dict[str, List[Dict]] = {}
-    for c in candidates:
-        by_source.setdefault(c["source"], []).append(c)
-    for src in by_source:
-        by_source[src].sort(key=lambda c: c["sharpness"], reverse=True)
-
-    kept: List[Dict] = []
-    sources = list(by_source.keys())
-    idx = {s: 0 for s in sources}
-    while len(kept) < max_keep:
-        progress = False
-        for s in sources:
-            if idx[s] < len(by_source[s]) and len(kept) < max_keep:
-                kept.append(by_source[s][idx[s]])
-                idx[s] += 1
-                progress = True
-        if not progress:
-            break
-    return kept
+                           max_keep: int,
+                           min_diversity: float = 0.02) -> List[Dict]:
+    """No-cluster fallback: run MaxMin across ALL candidates with no person
+    grouping. Used when --no-cluster is set."""
+    return _maxmin_select(candidates, target_n=max_keep,
+                           min_distance=min_diversity)
 
 
 def cmd_faces(args: argparse.Namespace) -> int:
-    """Phase 1: extract face crops with cluster-dedupe."""
+    """Phase 1: extract face crops grouped by person, with MaxMin diversity
+    sampling inside each person cluster.
+
+    Output structure (per-person subfolders):
+      <output>/person_00/face_001.png ... face_NNN.png
+      <output>/person_01/face_001.png ...
+      <output>/_extraction_log.json
+    """
     source_dir: Path = args.source
     output_dir: Path = args.output
     if not source_dir.exists():
@@ -410,20 +478,31 @@ def cmd_faces(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
 
-    count: int = args.count
+    per_person_count: int = args.per_person_count
+    max_total: int = args.max_total
+    # auto-scale min_diversity = 1/N if not explicitly set (per user formula:
+    # N=50 -> 0.02, N=100 -> 0.01, N=200 -> 0.005)
+    min_diversity: float = (args.min_diversity if args.min_diversity is not None
+                            else 1.0 / max(per_person_count, 1))
+    person_eps: float = args.person_eps
+    do_cluster: bool = not args.no_cluster
+
+    # per-video cap: enough to feed MaxMin for ~20 persons at this count
     per_video_cap: int = (args.per_video_cap
                           if args.per_video_cap is not None
-                          else max(1, math.ceil((count * OVERSAMPLE_FACTOR) / len(videos))))
+                          else max(1, math.ceil((per_person_count * 20) / len(videos))))
     sample_rate: float = args.sample_rate
     min_face_size: int = args.min_face_size
-    do_cluster: bool = not args.no_cluster
 
     print(f"[setup] source: {source_dir}")
     print(f"[setup] output: {output_dir}")
     print(f"[setup] {len(videos)} source video(s)")
-    print(f"[setup] count budget: {count}  per-video cap: {per_video_cap}  "
-          f"sample rate: {sample_rate} Hz  min face px: {min_face_size}  "
-          f"cluster: {do_cluster}")
+    print(f"[setup] per-person count: {per_person_count}  "
+          f"min diversity: {min_diversity:.4f} cos-dist  "
+          f"max total: {max_total}")
+    print(f"[setup] sample rate: {sample_rate} Hz  per-video cap: {per_video_cap}  "
+          f"min face px: {min_face_size}  cluster: {do_cluster}  "
+          f"person eps: {person_eps}")
 
     t0 = time.time()
     candidates = collect_face_candidates(
@@ -440,40 +519,76 @@ def cmd_faces(args: argparse.Namespace) -> int:
         return 4
 
     if do_cluster:
-        kept = cluster_candidates(candidates, max_keep=count, eps=0.4)
+        kept_per_person = cluster_then_maxmin(
+            candidates=candidates,
+            per_person_count=per_person_count,
+            min_diversity=min_diversity,
+            max_total=max_total,
+            person_eps=person_eps,
+        )
     else:
-        kept = naive_diversity_sample(candidates, max_keep=count)
+        # No clustering: single "person_00" bucket, MaxMin across all candidates.
+        flat = naive_diversity_sample(candidates,
+                                       max_keep=max_total,
+                                       min_diversity=min_diversity)
+        kept_per_person = {0: flat}
+        print(f"[faces] (no-cluster mode) MaxMin selected {len(flat)} of "
+              f"{len(candidates)} candidates  @ >= {min_diversity:.4f} cos-dist")
 
-    # write face_NNN.png files
+    # Write per-person subfolders
     per_video_stats: Counter = Counter()
-    for i, rep in enumerate(kept, start=1):
-        out_path = output_dir / f"face_{i:03d}.png"
-        cv2.imwrite(str(out_path), rep["crop"])
-        per_video_stats[Path(rep["source"]).name] += 1
+    per_person_stats: Dict[str, int] = {}
+    total_saved = 0
+    for lbl in sorted(kept_per_person.keys()):
+        members = kept_per_person[lbl]
+        subname = f"person_{lbl:02d}" if lbl >= 0 else "person_noise"
+        subfolder = output_dir / subname
+        subfolder.mkdir(parents=True, exist_ok=True)
+        for i, rep in enumerate(members, start=1):
+            out_path = subfolder / f"face_{i:03d}.png"
+            cv2.imwrite(str(out_path), rep["crop"])
+            per_video_stats[Path(rep["source"]).name] += 1
+            total_saved += 1
+        per_person_stats[subname] = len(members)
 
     log = {
-        "subject_hint": "faces extracted; user culls in this folder before phase 2",
+        "subject_hint": ("each person_NN/ subfolder contains MaxMin-diversified "
+                          "faces of one detected person; delete subfolders for "
+                          "non-target persons before running `spans`"),
+        "algorithm": "DBSCAN cluster by person + MaxMin diversity sampling within each cluster",
         "n_videos": len(videos),
         "n_face_candidates": len(candidates),
-        "n_clusters_or_groups": len(kept),
-        "n_saved": len(kept),
-        "cluster_dedupe": do_cluster,
+        "n_persons_detected": len(kept_per_person),
+        "n_saved": total_saved,
+        "cluster_mode": do_cluster,
+        "per_person_count": per_person_count,
+        "min_diversity_cos_dist": min_diversity,
+        "max_total": max_total,
+        "person_eps": person_eps,
         "sample_rate_hz": sample_rate,
         "per_video_cap": per_video_cap,
         "min_face_size_px": min_face_size,
+        "per_person_breakdown": per_person_stats,
         "per_video_breakdown": dict(per_video_stats),
         "elapsed_sec": round(time.time() - t0, 2),
     }
     (output_dir / "_extraction_log.json").write_text(
         json.dumps(log, indent=2), encoding="utf-8"
     )
+
     print(f"\n=== PHASE 1 DONE ===")
-    print(f"saved:    {len(kept)} face crops -> {output_dir}")
+    print(f"persons detected: {len(kept_per_person)}")
+    print(f"total saved:      {total_saved} face crops")
+    print(f"per person:")
+    for k, v in sorted(per_person_stats.items(), key=lambda kv: -kv[1]):
+        print(f"  {k}: {v}")
     print(f"per source video:")
     for k, v in per_video_stats.most_common():
         print(f"  {k}: {v}")
-    print(f"\nNEXT: open {output_dir} in File Explorer, delete every face that "
-          f"is NOT the target subject. Then run the `spans` subcommand.")
+    print(f"\nNEXT: open {output_dir} in File Explorer. Look at the FIRST")
+    print(f"image in each person_NN/ subfolder. DELETE the entire subfolder")
+    print(f"for every NON-target person. Then run the `spans` subcommand —")
+    print(f"it reads remaining face_*.png files recursively from this folder.")
     return 0
 
 
@@ -924,36 +1039,59 @@ def cmd_spans(args: argparse.Namespace) -> int:
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="LoRA Data Prep v0.0.2 — two-phase pipeline: bootstrap face "
-                    "reference set from source, then detect SOLO target spans."
+        description="LoRA Data Prep v0.0.5 — two-phase pipeline: cluster-by-person "
+                    "+ MaxMin-diversify faces, then detect SOLO target spans."
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     # --- faces subcommand
     pf = sub.add_parser(
         "faces",
-        help="Phase 1: extract clustered face crops from source videos.",
-        description="Sample source videos, detect faces (InsightFace), "
-                    "cluster-dedupe by embedding similarity (DBSCAN cosine), "
-                    "save top-N distinct face crops. User then manually deletes "
-                    "all non-target faces before running `spans`.",
+        help="Phase 1: cluster source faces by person + MaxMin-diversify within each.",
+        description="Sample source videos, detect faces (InsightFace), cluster "
+                    "by person identity (DBSCAN cosine), then within each "
+                    "person cluster apply MaxMin diversification (greedy "
+                    "farthest-point sampling — the standard algorithm used in "
+                    "surveillance gallery enrollment) to select up to N "
+                    "maximally-distinct faces of that person. Output is "
+                    "per-person subfolders; user deletes non-target person "
+                    "subfolders in File Explorer before running `spans`.",
     )
     pf.add_argument("--source", required=True, type=Path,
                     help="Folder of source videos (mp4/mkv/avi/mov/webm/wmv).")
     pf.add_argument("--output", required=True, type=Path,
-                    help="Folder where face_NNN.png crops are written.")
-    pf.add_argument("--count", type=int, default=100,
-                    help="Total budget of face crops to save (default 100).")
+                    help="Folder where person_NN/face_NNN.png crops are written.")
+    pf.add_argument("--per-person-count", type=int, default=50,
+                    help="Target faces per detected person (default 50). MaxMin "
+                         "selects up to this many maximally-distinct faces "
+                         "within each person cluster, or fewer if the diversity "
+                         "threshold is exhausted first.")
+    pf.add_argument("--min-diversity", type=float, default=None,
+                    help="Min cosine distance between any two kept faces of the "
+                         "same person. Default auto-scales to 1/per-person-count "
+                         "(N=50 -> 0.02, N=100 -> 0.01, N=200 -> 0.005). Lower "
+                         "= more similar faces accepted; higher = stricter.")
+    pf.add_argument("--max-total", type=int, default=1000,
+                    help="Hard upper bound on total face crops written across "
+                         "all person subfolders (default 1000). Caps runaway "
+                         "when many people are detected in source.")
+    pf.add_argument("--person-eps", type=float, default=0.55,
+                    help="DBSCAN cosine-distance eps for grouping faces by "
+                         "person identity (default 0.55). Lower = stricter "
+                         "(over-splits same person across angles). Higher = "
+                         "looser (may merge similar-looking different people).")
     pf.add_argument("--per-video-cap", type=int, default=None,
-                    help="Max face candidates per source video before clustering. "
-                         "Default = ceil(count * 5 / n_videos).")
+                    help="Max face candidates collected per source video before "
+                         "clustering. Default = ceil(per-person-count * 20 / "
+                         "n_videos), generous for up to ~20 distinct people.")
     pf.add_argument("--sample-rate", type=float, default=2.0,
                     help="Frames sampled per second of source (default 2.0).")
     pf.add_argument("--min-face-size", type=int, default=80,
                     help="Min face bbox edge in px (default 80).")
     pf.add_argument("--no-cluster", action="store_true",
-                    help="Disable DBSCAN clustering; round-robin source-diverse "
-                         "sample instead. Default is to cluster.")
+                    help="Skip per-person DBSCAN clustering. MaxMin-sample "
+                         "across ALL candidates as a single bucket, up to "
+                         "max-total. All output goes into person_00/.")
     pf.set_defaults(func=cmd_faces)
 
     # --- spans subcommand

@@ -4,6 +4,57 @@ Newest entries on top.
 
 ---
 
+## v0.0.5 — 2026-05-11 — MaxMin diversity sampling + per-person subfolders + launcher priority chain
+
+**By:** Claude in session with Dan.
+
+**Context:** v0.0.4 STEP 1 smoke test on real Ginger source produced only 8 face crops from 150 collected candidates (1 representative per detected person), of which only ~1 was Ginger. Dan diagnosed the algorithm objective was inverted: the old "cluster + 1 rep per cluster" pattern is dataset deduplication (drop near-duplicates to slim a training set) — the OPPOSITE of what's needed for face bootstrap. Correct objective: cluster by person, then within each person cluster keep MANY maximally-distinct faces.
+
+Dan's reframing: "give me 50 2% different looks of every different person you can find in these tapes" — exactly the surveillance gallery-enrollment pattern (CCTV / border / NIST FRVT). Algorithm name: **farthest-point sampling / MaxMin diversification / k-center greedy**. Implemented.
+
+Also bundled: launcher fixes for both projects (v0.0.4 launch.bat used bare `python`, hit system Python with no deps), and a scenedetect requirements.txt cleanup (PySceneDetect 0.7 dropped the `[opencv]` extra).
+
+**Shipped:**
+
+- Replaced `cluster_candidates()` (1-rep-per-cluster) with `cluster_then_maxmin()` (per-person DBSCAN + within-cluster MaxMin diversification).
+- `_maxmin_select()` helper: greedy farthest-point selection. Starts from the sharpest seed, repeatedly picks the candidate whose minimum cosine distance to anything already-selected is maximized. Stops at target count OR when min-distance falls below threshold.
+- Output structure changed: per-person subfolders. `<output>/person_00/face_001.png ... face_NNN.png`, `<output>/person_01/...`, etc. Each subfolder = one detected person's MaxMin-sampled face set. User deletes non-target subfolders for the cull pass — much faster than per-file culling.
+- New CLI flags on `faces` subcommand:
+  - `--per-person-count INT` (default 50, replaces v0.0.4's `--count`)
+  - `--min-diversity FLOAT` (default auto = 1/per-person-count: N=50 → 0.02, N=100 → 0.01)
+  - `--max-total INT` (default 1000, hard upper bound across all persons)
+  - `--person-eps FLOAT` (default 0.55, loosened from v0.0.4's clustering eps=0.4 to stop over-splitting same person across angle/lighting variations)
+- Loosened DBSCAN eps default 0.4 → 0.55 (keeps Ginger's front/profile/3-quarter angles in one cluster instead of three).
+- `build_reference_embedding()` in `spans` subcommand now walks the references folder recursively — supports both flat layout (legacy v0.0.4 output) and per-person subfolder layout (v0.0.5 default) without user shuffling.
+- GUI STEP 1 panel rebuilt with new field set: per-person count, min diversity (blank = auto), max total, person eps, sample rate, min face size, cluster-by-person checkbox.
+- GUI STEP 2 pre-check uses `rglob("*.png")` instead of `glob("*.png")` (per-person subfolder support).
+- `launch.bat` rewritten with priority chain: local `.venv` → `LORADATAPREP_PYTHON` env var → `%USERPROFILE%\Documents\ComfyUI\.venv\Scripts\python.exe` → friendly error. No more hardcoded paths, portable across users (uses `%USERPROFILE%`, not `C:\Users\danox`).
+- `requirements.txt`: `scenedetect[opencv]>=0.6` → `scenedetect>=0.6` (the `[opencv]` extra was dropped in PySceneDetect 0.7; opencv is now a base dep). Silences the pip-install warning.
+
+**Algorithm details:**
+
+Farthest-point sampling (a.k.a. MaxMin / k-center greedy) is the standard 2-approximation of the NP-hard k-center problem. Same algorithm used in:
+- Surveillance gallery enrollment (build N maximally-varied reference faces of a person of interest)
+- NIST FRVT gallery construction
+- Active learning (which samples to label next for maximum coverage)
+- Coreset selection (compress dataset, preserve coverage)
+- Recommendation diversity (Netflix, Google search result re-ranking)
+- 3D point cloud subsampling (PointNet++)
+
+Within-cluster MaxMin in our case: for each person cluster from DBSCAN, start with the sharpest face crop, repeatedly add the face whose minimum cosine distance to anything already-kept is maximized. Stops when target count reached OR no remaining face is at least `min_diversity` distant from every kept face.
+
+**Breaking changes vs v0.0.4:**
+
+- CLI `--count INT` flag REMOVED. New equivalent: `--per-person-count INT` (semantically different — was total budget, now per-person budget).
+- Output structure: was `<output>/face_NNN.png` flat. Now `<output>/person_NN/face_NNN.png` per-person.
+- GUI STEP 1 field labels changed (most renamed; "Face crop budget" → "Per-person count").
+
+`spans` subcommand still works with v0.0.4 flat-layout output via recursive read, so legacy users upgrading don't have to re-run STEP 1.
+
+**Not tested end-to-end** in this session beyond syntax + CLI argparse + GUI import. Dan to run STEP 1 with v0.0.5 against the Ginger source and report yield numbers.
+
+---
+
 ## v0.0.4 — 2026-05-11 — Session state persistence
 
 **By:** Claude in session with Dan.

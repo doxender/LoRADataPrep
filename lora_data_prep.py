@@ -1,12 +1,14 @@
 """
-lora_data_prep.py - Tkinter GUI wrapper around extract_clips.py. v0.0.4.
+lora_data_prep.py - Tkinter GUI wrapper around extract_clips.py. v0.0.5.
 
 Two-button workflow:
-  STEP 1  Extract face crops from source videos into <working>/faces/.
-          User then manually opens that folder and deletes all non-target faces.
-  STEP 2  Detect SOLO target spans across source videos. Reads the
-          (manually-culled) <working>/faces/ as the reference set.
-          Output: <working>/extracted/tier1/ and (relaxed) tier2/.
+  STEP 1  Cluster source faces by person + MaxMin-diversify within each
+          cluster. Output: <working>/faces/person_NN/face_NNN.png.
+          User deletes non-target person subfolders in File Explorer.
+  STEP 2  Detect SOLO target spans across source videos. Reads
+          <working>/faces/ recursively (per-person subfolder layout
+          supported natively). Output: <working>/extracted/tier1/ (and
+          relaxed: tier2/).
 
 Both buttons stream the subprocess stdout into a shared log area.
 
@@ -48,8 +50,11 @@ class App:
             "source": StringVar(),
             "working": StringVar(),
             "subject": StringVar(),
-            # step 1 (faces)
-            "count": StringVar(value="100"),
+            # step 1 (faces) — v0.0.5 MaxMin diversification
+            "per_person_count": StringVar(value="50"),
+            "min_diversity": StringVar(value=""),   # blank → auto = 1/per_person_count
+            "max_total": StringVar(value="1000"),
+            "person_eps": StringVar(value="0.55"),
             "sample_rate": StringVar(value="2.0"),
             "min_face_size_p1": StringVar(value="80"),
             "cluster": BooleanVar(value=True),
@@ -132,43 +137,65 @@ class App:
         ttk.Separator(self.root, orient="horizontal").pack(fill=X, padx=6, pady=8)
 
         # ---- STEP 1 ---- #
-        step1 = ttk.LabelFrame(self.root, text="STEP 1 — Extract face crops")
+        step1 = ttk.LabelFrame(self.root,
+                                text="STEP 1 — Cluster faces by person + MaxMin-diversify")
         step1.pack(fill=X, padx=6, pady=4)
 
-        # row 0: count + sample rate
-        ttk.Label(step1, text="Face crop budget").grid(row=0, column=0, sticky="w",
-                                                       padx=6, pady=3)
-        ttk.Entry(step1, textvariable=self.vars["count"], width=10).grid(
+        # row 0: per-person count + min diversity
+        ttk.Label(step1, text="Per-person count").grid(row=0, column=0, sticky="w",
+                                                        padx=6, pady=3)
+        ttk.Entry(step1, textvariable=self.vars["per_person_count"], width=10).grid(
             row=0, column=1, sticky="w", padx=6, pady=3
         )
-        ttk.Label(step1, text="Sample rate (Hz)").grid(row=0, column=2, sticky="w",
-                                                        padx=6, pady=3)
-        ttk.Entry(step1, textvariable=self.vars["sample_rate"], width=10).grid(
+        ttk.Label(step1, text="Min diversity (cos)").grid(row=0, column=2, sticky="w",
+                                                            padx=6, pady=3)
+        ttk.Entry(step1, textvariable=self.vars["min_diversity"], width=10).grid(
             row=0, column=3, sticky="w", padx=6, pady=3
         )
+        ttk.Label(step1, text="(blank = auto 1/N)",
+                  foreground="gray").grid(row=0, column=4, sticky="w", padx=4)
 
-        # row 1: min face size + cluster checkbox
-        ttk.Label(step1, text="Min face size (px)").grid(row=1, column=0, sticky="w",
-                                                          padx=6, pady=3)
-        ttk.Entry(step1, textvariable=self.vars["min_face_size_p1"], width=10).grid(
+        # row 1: max total + person eps
+        ttk.Label(step1, text="Max total").grid(row=1, column=0, sticky="w",
+                                                  padx=6, pady=3)
+        ttk.Entry(step1, textvariable=self.vars["max_total"], width=10).grid(
             row=1, column=1, sticky="w", padx=6, pady=3
         )
-        ttk.Checkbutton(step1, text="Cluster-dedupe (DBSCAN)",
-                         variable=self.vars["cluster"]).grid(
-            row=1, column=2, columnspan=2, sticky="w", padx=6, pady=3
+        ttk.Label(step1, text="Person eps (DBSCAN)").grid(row=1, column=2, sticky="w",
+                                                            padx=6, pady=3)
+        ttk.Entry(step1, textvariable=self.vars["person_eps"], width=10).grid(
+            row=1, column=3, sticky="w", padx=6, pady=3
         )
 
-        # row 2: buttons
+        # row 2: sample rate + min face size
+        ttk.Label(step1, text="Sample rate (Hz)").grid(row=2, column=0, sticky="w",
+                                                        padx=6, pady=3)
+        ttk.Entry(step1, textvariable=self.vars["sample_rate"], width=10).grid(
+            row=2, column=1, sticky="w", padx=6, pady=3
+        )
+        ttk.Label(step1, text="Min face size (px)").grid(row=2, column=2, sticky="w",
+                                                          padx=6, pady=3)
+        ttk.Entry(step1, textvariable=self.vars["min_face_size_p1"], width=10).grid(
+            row=2, column=3, sticky="w", padx=6, pady=3
+        )
+
+        # row 3: cluster checkbox
+        ttk.Checkbutton(step1, text="Cluster by person (DBSCAN) — uncheck for flat single-bucket MaxMin",
+                         variable=self.vars["cluster"]).grid(
+            row=3, column=0, columnspan=5, sticky="w", padx=6, pady=3
+        )
+
+        # row 4: buttons
         s1_btns = ttk.Frame(step1)
-        s1_btns.grid(row=2, column=0, columnspan=4, sticky="w", padx=4, pady=6)
+        s1_btns.grid(row=4, column=0, columnspan=5, sticky="w", padx=4, pady=6)
         self.btn_step1 = ttk.Button(s1_btns, text="Extract Face Crops",
                                      command=self._on_step1)
         self.btn_step1.pack(side=LEFT, padx=4)
         self.btn_open_faces = ttk.Button(s1_btns, text="Open Faces Folder",
                                           command=self._open_faces)
         self.btn_open_faces.pack(side=LEFT, padx=4)
-        ttk.Label(s1_btns, text="(after extraction, delete all non-target faces "
-                                "in File Explorer before STEP 2)",
+        ttk.Label(s1_btns, text="(after extraction, delete non-target person_NN/ "
+                                "subfolders before STEP 2)",
                   foreground="gray").pack(side=LEFT, padx=10)
 
         # ---- STEP 2 ---- #
@@ -359,9 +386,14 @@ class App:
         if not self._validate_common():
             return
         try:
-            int(self.vars["count"].get())
+            int(self.vars["per_person_count"].get())
+            int(self.vars["max_total"].get())
+            float(self.vars["person_eps"].get())
             float(self.vars["sample_rate"].get())
             int(self.vars["min_face_size_p1"].get())
+            md = self.vars["min_diversity"].get().strip()
+            if md:
+                float(md)   # validate
         except ValueError as e:
             messagebox.showerror("LoRA Data Prep",
                                   f"Numeric field invalid: {e}")
@@ -378,10 +410,15 @@ class App:
             sys.executable, "-u", str(EXTRACT_SCRIPT), "faces",
             "--source", self.vars["source"].get(),
             "--output", str(faces_dir),
-            "--count", self.vars["count"].get(),
+            "--per-person-count", self.vars["per_person_count"].get(),
+            "--max-total", self.vars["max_total"].get(),
+            "--person-eps", self.vars["person_eps"].get(),
             "--sample-rate", self.vars["sample_rate"].get(),
             "--min-face-size", self.vars["min_face_size_p1"].get(),
         ]
+        md = self.vars["min_diversity"].get().strip()
+        if md:
+            cmd.extend(["--min-diversity", md])
         if not self.vars["cluster"].get():
             cmd.append("--no-cluster")
 
@@ -413,11 +450,13 @@ class App:
             return
 
         faces_dir = self._faces_dir()
-        if not faces_dir.exists() or not any(faces_dir.glob("*.png")):
+        # v0.0.5 emits per-person subfolders (faces_dir/person_NN/face_*.png);
+        # legacy v0.0.4 emitted flat (faces_dir/face_*.png). rglob handles both.
+        if not faces_dir.exists() or not any(faces_dir.rglob("*.png")):
             messagebox.showerror(
                 "LoRA Data Prep",
-                f"No face crops found in:\n{faces_dir}\n\n"
-                "Run STEP 1 first, then cull non-target faces."
+                f"No face crops found (recursively) in:\n{faces_dir}\n\n"
+                "Run STEP 1 first, then cull non-target person_NN/ subfolders."
             )
             return
 

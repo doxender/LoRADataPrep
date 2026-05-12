@@ -4,6 +4,23 @@ Newest entries on top.
 
 ---
 
+## v0.0.7 — 2026-05-11 — Version single-source-of-truth + stale GUI title fix
+
+**By:** Claude in session with Dan.
+
+**Context:** Dan launched the v0.0.5/v0.0.6 build and noticed the GUI window title bar still said "LoRA Data Prep v0.0.2" — the title was hardcoded in lora_data_prep.py and never bumped across v0.0.3 through v0.0.6. My oversight (was bumping the CHANGELOG and the argparse description but not the Tk title). Fixed structurally so this can't recur.
+
+**Shipped:**
+
+- New file `_version.py` containing `__version__ = "0.0.7"` as the single source of truth.
+- `extract_clips.py`: imports `__version__` from `_version`, uses it in the argparse top-level description.
+- `lora_data_prep.py`: imports `__version__` from `_version`, uses it in the Tk root window title (`root.title(f"LoRA Data Prep v{__version__}")`).
+- Future version bumps: edit `_version.py` only. GUI title, CLI description, and any other version reference all update in lockstep.
+
+No functional changes — pure version-string hygiene. v0.0.5 algorithm + v0.0.6 docs ride forward unchanged.
+
+---
+
 ## v0.0.6 — 2026-05-11 — Docs: explain per-person folder output + yield expectations
 
 **By:** Claude in session with Dan.

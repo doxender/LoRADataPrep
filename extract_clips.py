@@ -50,6 +50,8 @@ from typing import Dict, List, Optional, Tuple
 import cv2  # type: ignore
 import numpy as np  # type: ignore
 
+from _version import __version__   # single source of truth (used in argparse description)
+
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -1039,8 +1041,9 @@ def cmd_spans(args: argparse.Namespace) -> int:
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="LoRA Data Prep v0.0.5 — two-phase pipeline: cluster-by-person "
-                    "+ MaxMin-diversify faces, then detect SOLO target spans."
+        description=f"LoRA Data Prep v{__version__} — two-phase pipeline: "
+                    "cluster-by-person + MaxMin-diversify faces, then detect "
+                    "SOLO target spans."
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 

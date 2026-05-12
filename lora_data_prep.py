@@ -38,11 +38,17 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 EXTRACT_SCRIPT = SCRIPT_DIR / "extract_clips.py"
 SETTINGS_FILE = SCRIPT_DIR / ".last_settings.json"
 
+# Single source of truth for version (shared with extract_clips.py)
+# — module-level import via the same directory.
+import sys as _sys
+_sys.path.insert(0, str(SCRIPT_DIR))
+from _version import __version__   # noqa: E402
+
 
 class App:
     def __init__(self, root: Tk) -> None:
         self.root = root
-        root.title("LoRA Data Prep v0.0.2")
+        root.title(f"LoRA Data Prep v{__version__}")
         root.geometry("880x820")
 
         self.vars = {

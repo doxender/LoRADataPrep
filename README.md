@@ -28,19 +28,25 @@ Phase 1 eliminates the "where do I get reference images of the subject?" problem
 ## Pipeline diagram
 
 ```
-                     STEP 1 — bootstrap reference set
-   ┌──────────────────────────────────────────────────────────────┐
-   │ source/  →  sample @ N Hz  →  InsightFace detect faces      │
-   │          →  DBSCAN cluster dedupe (cosine eps=0.4)           │
-   │          →  save sharpest rep per cluster                    │
-   │          →  working/faces/face_001.png … face_100.png        │
-   └──────────────────────────────────────────────────────────────┘
+                     STEP 1 — cluster by person + MaxMin-diversify per cluster
+   ┌──────────────────────────────────────────────────────────────────────┐
+   │ source/  →  sample @ N Hz  →  InsightFace detect faces              │
+   │          →  DBSCAN cluster by PERSON (cosine eps=0.55)               │
+   │          →  WITHIN each cluster: MaxMin (farthest-point) sampling    │
+   │             to keep up to --per-person-count maximally-distinct      │
+   │             faces, bounded below by --min-diversity threshold        │
+   │          →  save to per-person subfolders:                           │
+   │             working/faces/person_00/face_001.png … face_NNN.png      │
+   │             working/faces/person_01/face_001.png …                   │
+   │             working/faces/person_02/…                                │
+   └──────────────────────────────────────────────────────────────────────┘
 
-                     ↓  USER manually deletes non-target faces
+                     ↓  USER deletes non-target person_NN/ subfolders
 
                      STEP 2 — SOLO span extraction
    ┌──────────────────────────────────────────────────────────────┐
    │ working/faces/  →  averaged reference embedding              │
+   │                    (walks subfolders recursively)            │
    │ source/  →  sample @ M fps                                   │
    │          →  YOLO person count   ┐                            │
    │          →  InsightFace match    ├→ label SOLO_STRICT /      │
@@ -52,6 +58,94 @@ Phase 1 eliminates the "where do I get reference images of the subject?" problem
    │             (relaxed) working/extracted/tier2/...            │
    └──────────────────────────────────────────────────────────────┘
 ```
+
+## What STEP 1 actually produces — read this before running
+
+STEP 1 does **not** give you one folder of N faces. It gives you **one folder per detected person**, each containing up to `--per-person-count` maximally-diverse faces of that person.
+
+This matters because the cull workflow then becomes "delete the wrong **folders**" instead of "delete the wrong **files**" — a 5-click decision instead of a 200-click decision.
+
+### Folder structure after STEP 1
+
+For a source of 5 video clips containing the target subject (e.g. Ginger) plus several co-stars:
+
+```
+working/faces/
+   person_00/                 ← largest detected person (most on-screen time)
+      face_001.png            sharpest face crop in this person's cluster
+      face_002.png            most-different from face_001 (MaxMin pick #2)
+      face_003.png            most-different from {face_001, face_002}
+      ...
+      face_050.png            (default per-person-count = 50; capped at
+                               diversity threshold)
+   person_01/                 ← second person (could be a co-star, could be the target)
+      face_001.png …
+      face_NNN.png
+   person_02/
+      …
+   person_07/
+   _extraction_log.json       per-person counts + per-video stats + parameters
+```
+
+**Each person_NN/ folder is a different person detected by face embedding clustering.** Pictures in the same folder = same person (the algorithm believes), at different angles / expressions / lighting / hairstyles within whatever variation the source contained.
+
+### Identifying which folder is your target
+
+Open `working/faces/` in File Explorer with thumbnail preview enabled. **Look at `face_001.png` in each subfolder.** That's the sharpest face in that person's cluster — a reliable identity preview.
+
+You'll see, at a glance:
+
+```
+person_00/face_001.png   →  this is Ginger
+person_01/face_001.png   →  this is a male co-star
+person_02/face_001.png   →  this is another co-star
+person_03/face_001.png   →  background bartender or similar
+person_04/face_001.png   →  another female actor
+...
+```
+
+Delete the wrong folders. Done. STEP 2 reads `working/faces/` recursively and finds only the surviving (= target) faces.
+
+### How `--per-person-count` controls what you get
+
+`--per-person-count N` is the **target ceiling**, not a floor. The algorithm tries to give you N maximally-distinct faces of each detected person. It will give you fewer if:
+
+- The person doesn't have N visually-different faces in the source (e.g., a background extra only on screen 4 seconds at one angle → maybe 2-3 faces, not 50)
+- The diversity threshold `--min-diversity` (auto = 1/N) gets hit before reaching N (no more candidate faces are "different enough" from those already picked)
+
+Typical yield for the **target subject** (the person with the most on-screen time across your source):
+
+| `--per-person-count` | Typical target subject yield | Min diversity (auto = 1/N) |
+|---|---|---|
+| 30 | 25–30 faces | 0.033 cos-dist |
+| 50 (default) | 40–50 faces | 0.020 cos-dist |
+| 100 | 60–90 faces | 0.010 cos-dist |
+| 200 | 80–150 faces | 0.005 cos-dist |
+
+Diminishing returns past ~100 unless source has unusually high angle/expression variety. For most actor LoRA training, **40–80 distinct face crops is plenty** — going higher feeds the training set, but with progressively similar images that don't add much.
+
+### How many person_NN/ subfolders to expect
+
+Depends on the source. Rough heuristics:
+
+```
+Single solo actor source (e.g., interview, solo masturbation):  1–2 subfolders
+Two-actor scenes (typical porn):                                 2–4 subfolders
+Multi-actor scenes / orgies / cast videos:                       5–12 subfolders
+Documentary / public-event footage:                              10–30+ subfolders
+                                                                 (every background face counts)
+```
+
+If you see WAY more subfolders than you expected, two likely causes:
+
+1. **`--person-eps` too strict** (default 0.55) — the same person is being split across multiple clusters due to angle/lighting variation. Loosen to 0.6 or 0.65 and re-run.
+2. **`--min-face-size` too low** — small background faces are getting clustered separately. Raise from 80 to 120 to filter them out.
+
+If you see FEWER subfolders than you expected (e.g., Ginger and a co-star merged into one cluster), the opposite — `--person-eps` is too loose. Tighten to 0.45-0.5.
+
+### `--max-total` hard cap
+
+If you have a source with 30 detected people and ask for 50 faces of each, that's potentially 1500 face crops written. `--max-total` (default 1000) is a safety cap on total disk writes. Processed in order of cluster size — largest clusters (which include your target) get served first, smaller ones may be truncated.
 
 ## Running it
 

@@ -1,6 +1,6 @@
 # LoRADataPrep — CONTEXT
 
-**Version:** v0.0.3 (face-bootstrap + SOLO spans + tier1/tier2 + crop-to-target + reject-overlap)
+**Version:** v0.0.6 (per-person MaxMin diversity sampling + per-person subfolders + launcher priority chain + docs)
 **Status:** Active. Training-side data prep for the AI Actor POC.
 **Language:** Python 3.10+ (3.14 OK with MSVC Build Tools for insightface compile)
 **Audience:** Dan (and any future operator) preparing input data for Wan 2.2 video LoRA training.

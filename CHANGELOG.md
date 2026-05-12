@@ -4,6 +4,30 @@ Newest entries on top.
 
 ---
 
+## v0.0.6 — 2026-05-11 — Docs: explain per-person folder output + yield expectations
+
+**By:** Claude in session with Dan.
+
+**Context:** Dan: "Before we push make sure we document what the number count and folders will do in the docs. People need to know that they will end up with, potentially, a LOT of face folders and a NUMBER of distinct views of their subject." v0.0.5 introduced the per-person subfolder output structure without yet documenting it user-facing — fixed here.
+
+**Shipped:**
+
+- README.md: new "What STEP 1 actually produces — read this before running" section. Covers:
+  - The per-person folder structure (one subfolder per detected person, not one flat folder)
+  - Concrete example of working/faces/person_00/face_001.png ... face_NNN.png layout
+  - How to identify which folder is your target (eyeball face_001.png in each)
+  - Cull workflow: delete wrong folders (5 clicks), not wrong files (200 clicks)
+  - What --per-person-count actually does (target ceiling, not floor)
+  - Typical target subject yield by N (30→25-30, 50→40-50, 100→60-90, 200→80-150)
+  - Expected number of person_NN/ subfolders by source type (1-2 for solo content, 2-4 for two-actor, 5-12 for multi-actor, 10-30+ for documentary/public events)
+  - Troubleshooting guidance for "too many subfolders" (loosen person-eps, raise min-face-size) and "too few" (tighten person-eps)
+  - --max-total hard cap explanation
+- CONTEXT.md: version-line bump to v0.0.6.
+
+No code changes. Docs-only patch.
+
+---
+
 ## v0.0.5 — 2026-05-11 — MaxMin diversity sampling + per-person subfolders + launcher priority chain
 
 **By:** Claude in session with Dan.

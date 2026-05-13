@@ -10,4 +10,4 @@ from here. Bumping version = edit this one line. Used for:
 Convention: bump on every shipped change per standing rule.
 """
 
-__version__ = "0.0.7"
+__version__ = "0.0.9"

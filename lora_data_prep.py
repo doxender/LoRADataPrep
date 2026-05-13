@@ -1,5 +1,5 @@
 """
-lora_data_prep.py - Tkinter GUI wrapper around extract_clips.py. v0.0.5.
+lora_data_prep.py - Tkinter GUI wrapper around extract_clips.py.
 
 Two-button workflow:
   STEP 1  Cluster source faces by person + MaxMin-diversify within each
@@ -116,8 +116,57 @@ class App:
             print(f"[settings] save failed: {e}")
 
     def _on_close(self) -> None:
+        # If a subprocess is running, confirm before killing the tree.
+        # Capture the handle into a local so a thread-side _proc=None
+        # doesn't race the check.
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            confirm = messagebox.askyesno(
+                "LoRA Data Prep",
+                "A job is currently running.\n\n"
+                "Close the window and terminate the running process?",
+                default=messagebox.NO,
+            )
+            if not confirm:
+                return  # user cancelled — keep window open, job keeps running
+            self._kill_subprocess(proc)
         self._save_settings()
         self.root.destroy()
+
+    def _kill_subprocess(self, proc: subprocess.Popen) -> None:
+        """Terminate a running subprocess AND its descendants.
+
+        Closing the Tk window does NOT auto-kill child processes on Windows,
+        so without this the extract_clips.py worker (holding insightface +
+        opencv + ~1 GB of face-embedding cache in RAM) outlives its parent
+        GUI and becomes an orphan eating RAM and CPU until it finishes
+        naturally. This walks the process tree and forces termination.
+
+        On Windows uses `taskkill /T /F` — /T walks the tree, /F forces.
+        On POSIX uses Popen.terminate() with a short wait then Popen.kill().
+        """
+        try:
+            if sys.platform.startswith("win"):
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    check=False,
+                    capture_output=True,
+                    timeout=5,
+                )
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except Exception as e:
+            # Last-ditch — try Popen.kill() and swallow errors so the
+            # window-close path is never blocked.
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            print(f"[shutdown] subprocess kill warning: {e}", file=sys.stderr)
 
     # ---- UI construction ---- #
 

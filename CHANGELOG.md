@@ -4,6 +4,88 @@ Newest entries on top.
 
 ---
 
+## v0.0.9 — 2026-05-12 — Kill child subprocess on window close (orphan-process fix)
+
+**By:** Claude (Jenny) in session with Dan.
+
+**Context:** Dan caught this watching Task Manager — he'd started and stopped face-extraction runs multiple times throughout the morning and noticed Python processes accumulating in RAM. Closing the Tk GUI window destroyed the GUI but left the `extract_clips.py` worker subprocess running. Each orphaned worker held ~1 GB of InsightFace `buffalo_l` + YOLOv8n + opencv buffers + face-embedding cache resident until it either finished naturally or was Task-Manager-killed. Multiple stop-and-start cycles = multiple zombies. On Windows, child processes do NOT receive termination signals when their parent process exits — so without explicit cleanup, this leaks.
+
+**Fix:**
+
+`_on_close()` now:
+
+1. Captures `self._proc` into a local handle (avoids a race with the worker thread setting `_proc=None`).
+2. Checks if the subprocess is still alive (`proc.poll() is None`).
+3. If alive, shows a confirmation dialog: "A job is currently running. Close the window and terminate the running process?" Default = No (safer — easy to fat-finger the close button mid-run).
+4. If confirmed (or no job running), calls the new `_kill_subprocess(proc)` helper before destroying the Tk root.
+
+New `_kill_subprocess()` helper:
+
+- **Windows path:** `taskkill /F /T /PID <pid>` — `/T` walks the process tree (covers any descendant python.exe forks), `/F` forces termination. 5-sec timeout so the close path is never blocked.
+- **POSIX path:** `Popen.terminate()` with a 5-sec wait, then `Popen.kill()` as a fallback.
+- **Last-ditch:** if both paths fail, swallow the exception and log to stderr — closing the window is never blocked by a kill failure.
+
+**Behavior matrix:**
+
+```
+Close window — no job running:    saves settings, destroys window. Same as before.
+Close window — job running:        confirmation dialog → kill tree → save → destroy.
+                                   No → return; window stays open, job keeps running.
+```
+
+**Caveat:** On Windows with `creationflags=0` (the default we use), the subprocess belongs to the same console process group as the parent. Ctrl-C in the launching terminal would propagate to both. Not relevant for the pythonw-launched GUI case (no console), but worth noting if anyone ever runs the GUI from a `cmd` window manually.
+
+**Also:** dropped a stale "v0.0.5" inline mention from the module docstring header — version belongs in `_version.py` per the SoT convention.
+
+---
+
+## v0.0.8 — 2026-05-12 — Portable launcher (.lnk + .ico in user programs folder)
+
+**By:** Claude (Jenny) in session with Dan.
+
+**Context:** Dan wanted the tool launchable like any other Windows app — a folder he can double-click an icon in, no cmd-window flash, no thinking about source paths. Architecture A picked: source stays at `C:\ComputerSource\LoRADataPrep\`, launcher folder lives at `C:\Users\danox\programs\LoRADataPrep\`.
+
+**Shipped:**
+
+- `launch.bat` rewritten to use `pythonw.exe` instead of `python.exe` (suppresses the cmd-console window during launch; GUI still appears). Priority chain unchanged: local .venv → `LORADATAPREP_PYTHON` env var → ComfyUI venv at default location. Error path now uses a `MessageBox` popup (pythonw has no console to write to).
+- `LoRADataPrep.ico` generated via PIL (256×256 multi-size .ico — viewfinder-bracket motif + LDP monogram on dark navy). Lives next to `launch.bat` in the source repo, version-controlled.
+- New folder `C:\Users\danox\programs\LoRADataPrep\` containing:
+  - `LoRADataPrep.lnk` — Windows shortcut targeting `C:\ComputerSource\LoRADataPrep\launch.bat`, using `LoRADataPrep.ico` for display, run-minimized window style.
+  - `README.txt` — short note explaining the folder is the launcher; source lives at `C:\ComputerSource\LoRADataPrep\`.
+
+**How it feels now:**
+
+```
+Open Windows Explorer → C:\Users\danox\programs\LoRADataPrep\
+Double-click LoRADataPrep.lnk
+→ Tk GUI appears. No cmd window. No console flash.
+```
+
+**Icon regeneration snippet** (if it ever goes missing — paste into the ComfyUI-venv Python):
+
+```python
+from PIL import Image, ImageDraw, ImageFont
+img = Image.new('RGB', (256, 256), '#1a2b4d')
+d = ImageDraw.Draw(img)
+br_thick, br_len, br_inset, br_color = 8, 50, 24, '#5db5ff'
+for x0, y0 in [(br_inset, br_inset), (256-br_inset-br_len, br_inset),
+               (br_inset, 256-br_inset-br_thick), (256-br_inset-br_len, 256-br_inset-br_thick)]:
+    d.rectangle([x0, y0, x0+br_len, y0+br_thick], fill=br_color)
+for x0, y0 in [(br_inset, br_inset), (256-br_inset-br_thick, br_inset),
+               (br_inset, 256-br_inset-br_len), (256-br_inset-br_thick, 256-br_inset-br_len)]:
+    d.rectangle([x0, y0, x0+br_thick, y0+br_len], fill=br_color)
+font = ImageFont.truetype('arialbd.ttf', 92)
+bbox = d.textbbox((0, 0), 'LDP', font=font)
+w, h = bbox[2]-bbox[0], bbox[3]-bbox[1]
+d.text(((256-w)/2 - bbox[0], (256-h)/2 - bbox[1] - 4), 'LDP', fill='#f0f0f0', font=font)
+img.save(r'C:\ComputerSource\LoRADataPrep\LoRADataPrep.ico',
+         sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])
+```
+
+**Caveat:** because `pythonw.exe` runs with no console, GUI-side Python errors no longer print to a visible window. If the GUI fails to launch and you need stderr, run `launch.bat` from a manually-opened `cmd` window with `python.exe` substituted in temporarily — or check the launch.bat error popup which still fires if Python itself isn't found.
+
+---
+
 ## v0.0.7 — 2026-05-11 — Version single-source-of-truth + stale GUI title fix
 
 **By:** Claude in session with Dan.
